@@ -85,11 +85,13 @@ export class Renderer {
     if (this.levelCanvas) ctx.drawImage(this.levelCanvas, 0, 0);
 
     this.drawRoom(world);
+    this.drawHazards(world);
     this.drawPickups(world);
     this.drawZombies(world);
     this.drawAcids(world);
     this.drawPlayer(world);
     this.drawBullets(world);
+    this.drawBolts(world);
     this.drawNoises(world);
     this.drawParticles(world);
     this.drawTexts(world);
@@ -281,6 +283,51 @@ export class Renderer {
     }
   }
 
+  private drawHazards(world: World): void {
+    const { ctx } = this;
+    for (const h of world.hazards) {
+      const pulse = 0.5 + 0.5 * Math.sin(h.pulse);
+      this.glow(h.x, h.y, h.r * 1.1, '#b28bff', 0.16 + pulse * 0.08);
+      ctx.beginPath();
+      ctx.arc(h.x, h.y, h.r * (0.86 + pulse * 0.06), 0, TAU);
+      ctx.fillStyle = `rgba(150,90,220,${0.12 + pulse * 0.06})`;
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = `rgba(200,150,255,${0.28 + pulse * 0.22})`;
+      ctx.stroke();
+
+      for (let i = 0; i < 3; i++) {
+        const a = h.pulse * (0.6 + i * 0.2) + i * 2.1;
+        const rr = h.r * (0.35 + i * 0.2);
+        ctx.beginPath();
+        ctx.arc(h.x + Math.cos(a) * rr, h.y + Math.sin(a) * rr, 4 + pulse * 3, 0, TAU);
+        ctx.fillStyle = 'rgba(220,180,255,0.35)';
+        ctx.fill();
+      }
+    }
+  }
+
+  private drawBolts(world: World): void {
+    const { ctx } = this;
+    for (const b of world.bolts) {
+      const k = Math.max(0, b.life / b.maxLife);
+      ctx.globalAlpha = k;
+      ctx.strokeStyle = '#8fd7ff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(b.x1, b.y1);
+      const segs = 4;
+      for (let i = 1; i <= segs; i++) {
+        const t = i / segs;
+        const jitter = i === segs ? 0 : rand(-9, 9);
+        ctx.lineTo(b.x1 + (b.x2 - b.x1) * t + jitter, b.y1 + (b.y2 - b.y1) * t + rand(-9, 9));
+      }
+      ctx.stroke();
+      this.glow(b.x2, b.y2, 20, '#8fd7ff', 0.4 * k);
+    }
+    ctx.globalAlpha = 1;
+  }
+
   private drawPickups(world: World): void {
     const { ctx } = this;
     const t = performance.now() / 1000;
@@ -371,6 +418,22 @@ export class Renderer {
         ctx.arc(0, 0, z.radius * (1 + pulse * 0.12), 0, TAU);
         ctx.fillStyle = def.color;
         ctx.fill();
+      }
+      if (z.elite) {
+        ctx.globalAlpha = 0.75;
+        ctx.strokeStyle = '#ffd166';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, 0, z.radius + 7 + pulse * 3, 0, TAU);
+        ctx.stroke();
+      }
+      if (z.slowT > 0) {
+        ctx.globalAlpha = 0.5;
+        ctx.strokeStyle = '#8fd7ff';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, z.radius + 11, 0, TAU);
+        ctx.stroke();
       }
       ctx.restore();
     }
@@ -524,7 +587,7 @@ export class Renderer {
     const { ctx, width, height } = this;
     const px = world.player.x - world.camX;
     const py = world.player.y - world.camY;
-    const radius = Math.max(width, height) * 0.68;
+    const radius = Math.max(width, height) * 0.68 * world.lightMul;
     const grad = ctx.createRadialGradient(px, py, 70, px, py, radius);
     grad.addColorStop(0, 'rgba(4,6,10,0)');
     grad.addColorStop(0.45, 'rgba(4,6,10,0.1)');

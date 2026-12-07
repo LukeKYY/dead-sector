@@ -32,6 +32,13 @@ export class Player {
   dashCdMul = 1;
   pierce = 0;
   lifesteal = 0;
+  explosive = 0;
+  arc = 0;
+  slowHit = 0;
+  thorns = 0;
+  dashBlast = 0;
+  berserk = 0;
+  scavenger = 0;
 
   hitFlash = 0;
   invuln = 0;
@@ -63,6 +70,8 @@ export class Zombie {
   windup = 0;
   hitFlash = 0;
   alert = false;
+  elite = false;
+  slowT = 0;
   memoryX = 0;
   memoryY = 0;
   memoryT = 0;
@@ -138,6 +147,20 @@ export class Acid {
     this.y = y;
     this.vx = vx;
     this.vy = vy;
+  }
+}
+
+/** 房间词条制造的地面危险区（如腐蚀脓池） */
+export class Hazard {
+  x: number;
+  y: number;
+  r: number;
+  pulse = Math.random() * TAU;
+
+  constructor(x: number, y: number, r: number) {
+    this.x = x;
+    this.y = y;
+    this.r = r;
   }
 }
 

@@ -1,5 +1,5 @@
 import type { World } from '../game/world';
-import { RARITY_COLOR, TILE, WEAPONS, type UpgradeDef } from '../game/config';
+import { RARITY_COLOR, RUN_CFG, WEAPONS, type UpgradeDef } from '../game/config';
 import { clamp } from '../core/math';
 import { CARD_H, CARD_W, cardRect, pointInCard } from './cardLayout';
 
@@ -72,21 +72,21 @@ export function drawHud(ctx: CanvasRenderingContext2D, world: World, w: number, 
   const scale = Math.max(0.62, Math.min(1, w / 1180));
   ctx.save();
   ctx.scale(scale, scale);
-  drawHudInner(ctx, world, w / scale, h / scale, scale);
+  drawHudInner(ctx, world, w / scale, h / scale);
   ctx.restore();
 
   if (world.phase === 'choice') drawCards(ctx, world, w, h, mx, my);
   else if (world.phase === 'play') drawCrosshair(ctx, mx, my);
 }
 
-function drawHudInner(ctx: CanvasRenderingContext2D, world: World, w: number, h: number, scale: number): void {
+function drawHudInner(ctx: CanvasRenderingContext2D, world: World, w: number, h: number): void {
   drawVitals(ctx, world, 30, 34);
   drawWeapons(ctx, world, w);
   drawObjective(ctx, world, w);
+  drawModifier(ctx, world, w);
   drawMessage(ctx, world, w, h);
   drawUpgradeChips(ctx, world, 30, h - 26);
   drawDash(ctx, world, w, h);
-  drawCompass(ctx, world, w, h, scale);
   if (world.phase === 'dead' || world.phase === 'victory') drawEnd(ctx, world, w, h);
 }
 
@@ -161,14 +161,8 @@ function drawWeapons(ctx: CanvasRenderingContext2D, world: World, w: number): vo
 
 function drawObjective(ctx: CanvasRenderingContext2D, world: World, w: number): void {
   const total = world.level.rooms.length;
-  const waves = 2;
+  const waves = RUN_CFG.wavesPerRoom;
   const cx = w / 2;
-
-  if (world.roomState === 'idle') {
-    label(ctx, `前往 房间 ${world.roomIndex + 1} / ${total}`, cx, 44, 15, '#ffd166', 'center', 700);
-    label(ctx, '走廊里的丧尸不会刷新，先补弹', cx, 64, 10, 'rgba(121,246,255,0.45)', 'center', 500);
-    return;
-  }
 
   const active = world.roomState === 'active';
   label(
@@ -185,8 +179,15 @@ function drawObjective(ctx: CanvasRenderingContext2D, world: World, w: number): 
   if (active) {
     label(ctx, `剩余 ${world.remaining}  ·  清除 ${world.kills}  ·  ${formatTime(world.time)}`, cx, 64, 10, 'rgba(121,246,255,0.5)', 'center', 500);
   } else {
-    label(ctx, '房间已清空 · 选择强化', cx, 64, 10, 'rgba(121,255,176,0.7)', 'center', 500);
+    label(ctx, '本波已清空 · 选择强化', cx, 64, 10, 'rgba(121,255,176,0.7)', 'center', 500);
   }
+}
+
+function drawModifier(ctx: CanvasRenderingContext2D, world: World, w: number): void {
+  const m = world.modifier;
+  if (!m || world.phase === 'title') return;
+  const color = m.tone === 'danger' ? '#ff8a5c' : '#79ffb0';
+  label(ctx, `${m.tone === 'danger' ? '⚠' : '✦'} ${m.name} · ${m.desc}`, w / 2, 86, 10, color, 'center', 600);
 }
 
 function drawMessage(ctx: CanvasRenderingContext2D, world: World, w: number, h: number): void {
@@ -239,41 +240,6 @@ function drawDash(ctx: CanvasRenderingContext2D, world: World, w: number, h: num
   label(ctx, 'SHIFT', w / 2, y + 20, 8, 'rgba(121,246,255,0.25)', 'center', 500);
 }
 
-function drawCompass(ctx: CanvasRenderingContext2D, world: World, w: number, h: number, scale: number): void {
-  if (world.phase !== 'play' || world.roomState !== 'idle') return;
-  const room = world.level.rooms[world.roomIndex];
-  if (!room) return;
-
-  const targetX = room.cx * TILE;
-  const targetY = room.cy * TILE;
-  const sx = (targetX - world.camX) / scale;
-  const sy = (targetY - world.camY) / scale;
-  if (sx > 50 && sx < w - 50 && sy > 50 && sy < h - 50) return;
-
-  const cx = w / 2;
-  const cy = h / 2;
-  const a = Math.atan2(sy - cy, sx - cx);
-  const r = Math.min(w, h) * 0.34;
-  const ax = cx + Math.cos(a) * r;
-  const ay = cy + Math.sin(a) * r;
-
-  ctx.save();
-  ctx.translate(ax, ay);
-  ctx.rotate(a);
-  ctx.beginPath();
-  ctx.moveTo(15, 0);
-  ctx.lineTo(-9, -9);
-  ctx.lineTo(-9, 9);
-  ctx.closePath();
-  ctx.fillStyle = '#ffd166';
-  ctx.globalAlpha = 0.9;
-  ctx.fill();
-  ctx.restore();
-
-  const meters = Math.round(Math.hypot(sx - cx, sy - cy) / 12);
-  label(ctx, `${meters}m`, ax, ay + 26, 10, 'rgba(255,209,102,0.75)', 'center', 600);
-}
-
 function drawCrosshair(ctx: CanvasRenderingContext2D, x: number, y: number): void {
   ctx.save();
   ctx.strokeStyle = 'rgba(121,246,255,0.75)';
@@ -302,7 +268,7 @@ function drawCards(ctx: CanvasRenderingContext2D, world: World, w: number, h: nu
 
   const first = cardRect(0, w, h);
   const titleY = Math.max(78, first.y - 52);
-  label(ctx, `房间 ${world.roomIndex + 1} 已清空`, w / 2, titleY, 26, '#d8fdff', 'center', 700);
+  label(ctx, `第 ${world.waveIndex + 1} 波已清空 · 房间 ${world.roomIndex + 1} / ${world.level.rooms.length}`, w / 2, titleY, 26, '#d8fdff', 'center', 700);
   label(ctx, '选择一项强化（按 1 / 2 / 3 或点击）', w / 2, titleY + 28, 11, 'rgba(121,246,255,0.55)', 'center', 500);
 
   for (let i = 0; i < world.offered.length; i++) {
@@ -368,7 +334,7 @@ function drawTitle(ctx: CanvasRenderingContext2D, world: World, w: number, h: nu
   ctx.restore();
 
   label(ctx, '清 道 夫 · 房间清理 v0.2', cx, ty + 34, 13, 'rgba(121,246,255,0.7)', 'center', 500);
-  label(ctx, '进房间 → 被封锁 → 杀穿两波 → 选强化 → 下一间', cx, ty + 62, 11, 'rgba(200,235,245,0.45)', 'center', 400);
+  label(ctx, '进房 → 落闸 → 杀穿三波 → 每波选强化 → 推进下一间', cx, ty + 62, 11, 'rgba(200,235,245,0.45)', 'center', 400);
 
   const rows: Array<[string, string]> = [
     ['WASD', '移动'],
@@ -394,7 +360,7 @@ function drawTitle(ctx: CanvasRenderingContext2D, world: World, w: number, h: nu
   label(ctx, '按 空格 / 点击 开始', cx, h * 0.82, 15, '#79ffb0', 'center', 700);
   ctx.globalAlpha = 1;
 
-  label(ctx, `${world.level.rooms.length} 个房间 · 每间 2 波 · 自动开火默认开启`, cx, h - 26, 10, 'rgba(121,246,255,0.28)', 'center', 400);
+  label(ctx, `${world.level.rooms.length} 个房间 · 每间 3 波 · 每波结束选强化`, cx, h - 26, 10, 'rgba(121,246,255,0.28)', 'center', 400);
 }
 
 function drawEnd(ctx: CanvasRenderingContext2D, world: World, w: number, h: number): void {

@@ -25,8 +25,8 @@ export class Level {
     for (let attempt = 0; attempt < 16; attempt++) {
       this.rooms = [];
       for (let i = 0; i < 800 && this.rooms.length < RUN_CFG.rooms; i++) {
-        const w = randInt(9, 12);
-        const h = randInt(8, 10);
+        const w = randInt(12, 15);
+        const h = randInt(10, 13);
         const x = randInt(2, this.cols - w - 3);
         const y = randInt(2, this.rows - h - 3);
         const room: Room = { x, y, w, h, cx: Math.floor(x + w / 2), cy: Math.floor(y + h / 2) };

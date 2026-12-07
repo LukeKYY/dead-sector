@@ -1,27 +1,39 @@
 import {
   PLAYER_CFG,
   RARITY_WEIGHT,
+  ROOM_MODIFIERS,
   RUN_CFG,
+  TILE,
   UPGRADES,
   WEAPONS,
   ZOMBIE_TYPES,
+  type RoomModifier,
   type UpgradeDef,
   type ZombieKind,
 } from './config';
 import { Level, type Room } from './level';
-import { Player, Zombie, Bullet, Acid, Pickup, Particle, FloatText, type PickupKind } from './entities';
+import { Player, Zombie, Bullet, Acid, Pickup, Particle, FloatText, Hazard, type PickupKind } from './entities';
 import type { Input } from '../core/input';
 import { clamp, damp, dist, rand, TAU } from '../core/math';
 import { cardRect, pointInCard } from '../ui/cardLayout';
 
 export type Phase = 'title' | 'play' | 'choice' | 'dead' | 'victory';
 
-type RoomState = 'idle' | 'active' | 'cleared';
+type RoomState = 'active' | 'cleared';
 
 interface NoiseEvent {
   x: number;
   y: number;
   r: number;
+  life: number;
+  maxLife: number;
+}
+
+export interface Bolt {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
   life: number;
   maxLife: number;
 }
@@ -36,6 +48,8 @@ export class World {
   particles: Particle[] = [];
   texts: FloatText[] = [];
   noises: NoiseEvent[] = [];
+  bolts: Bolt[] = [];
+  hazards: Hazard[] = [];
 
   phase: Phase = 'title';
   endReason = '';
@@ -44,12 +58,22 @@ export class World {
   kills = 0;
 
   roomIndex = 0;
-  roomState: RoomState = 'idle';
+  roomState: RoomState = 'active';
   waveIndex = 0;
   waveQueue = 0;
   spawnTimer = 0;
   waveGapTimer = 0;
-  choiceDelay = 0;
+  wavesWoken = false;
+  pendingAfterChoice: 'wave' | 'room' = 'wave';
+
+  modifier: RoomModifier | null = null;
+  private modifierPool: RoomModifier[] = [];
+  zombieSpeedMul = 1;
+  zombieHpMul = 1;
+  noiseMul = 1;
+  lightMul = 1;
+  eliteChance = 0;
+  dropMul = 1;
 
   offered: UpgradeDef[] = [];
   upgrades: UpgradeDef[] = [];
@@ -87,11 +111,15 @@ export class World {
     return Math.round(WEAPONS[index].magSize * this.player.magMul);
   }
 
+  maxAlive(): number {
+    return RUN_CFG.maxAlive[Math.min(this.roomIndex, RUN_CFG.maxAlive.length - 1)];
+  }
+
   startRun(): void {
     this.level = new Level();
     this.setupRun();
     this.phase = 'play';
-    this.beginRoom();
+    this.enterRoom();
   }
 
   private setupRun(): void {
@@ -123,6 +151,13 @@ export class World {
     p.dashCdMul = 1;
     p.pierce = 0;
     p.lifesteal = 0;
+    p.explosive = 0;
+    p.arc = 0;
+    p.slowHit = 0;
+    p.thorns = 0;
+    p.dashBlast = 0;
+    p.berserk = 0;
+    p.scavenger = 0;
     p.hitFlash = 0;
     p.invuln = 0;
     p.dashTimer = 0;
@@ -135,16 +170,19 @@ export class World {
     this.particles = [];
     this.texts = [];
     this.noises = [];
+    this.bolts = [];
+    this.hazards = [];
 
     this.time = 0;
     this.kills = 0;
     this.roomIndex = 0;
-    this.roomState = 'idle';
+    this.roomState = 'active';
     this.waveIndex = 0;
     this.waveQueue = 0;
     this.spawnTimer = 0;
     this.waveGapTimer = 0;
-    this.choiceDelay = 0;
+    this.wavesWoken = false;
+    this.pendingAfterChoice = 'wave';
     this.offered = [];
     this.upgrades = [];
     this.shake = 0;
@@ -152,6 +190,15 @@ export class World {
     this.endReason = '';
     this.message = '';
     this.msgTimer = 0;
+
+    this.modifier = null;
+    this.modifierPool = [...ROOM_MODIFIERS].sort(() => Math.random() - 0.5);
+    this.zombieSpeedMul = 1;
+    this.zombieHpMul = 1;
+    this.noiseMul = 1;
+    this.lightMul = 1;
+    this.eliteChance = 0;
+    this.dropMul = 1;
 
     this.camX = clamp(p.x - this.viewW / 2, 0, Math.max(0, this.level.pixelWidth - this.viewW));
     this.camY = clamp(p.y - this.viewH / 2, 0, Math.max(0, this.level.pixelHeight - this.viewH));
@@ -188,6 +235,7 @@ export class World {
     this.updateBullets(dt);
     this.updateAcids(dt);
     this.updateZombies(dt);
+    this.updateHazards(dt);
     this.updatePickups(dt);
     this.updateParticles(dt);
     this.updateNoises(dt);
@@ -197,80 +245,110 @@ export class World {
 
   private updateRoom(dt: number): void {
     const room = this.room;
-    if (!room) return;
+    if (!room || this.roomState !== 'active') return;
 
-    if (this.roomState === 'idle') {
-      const rect = this.level.roomRect(room);
-      if (this.insideRect(this.player.x, this.player.y, rect, 10)) this.beginRoom();
-      return;
-    }
-
-    if (this.roomState === 'active') {
-      if (this.waveQueue > 0) {
-        if (this.zombies.length < RUN_CFG.maxAlive) {
-          this.spawnTimer -= dt;
-          if (this.spawnTimer <= 0) {
-            this.spawnZombieInRoom(room);
-            this.waveQueue--;
-            this.spawnTimer = RUN_CFG.spawnInterval;
-          }
-        }
-        return;
-      }
-
-      if (this.zombies.length === 0) {
-        this.waveGapTimer -= dt;
-        if (this.waveGapTimer <= 0) {
-          const waves = RUN_CFG.waves[Math.min(this.roomIndex, RUN_CFG.waves.length - 1)];
-          if (this.waveIndex + 1 < waves.length) {
-            this.waveIndex++;
-            this.startWave();
-            this.talk(`第 ${this.waveIndex + 1} 波`, 1.1);
-          } else {
-            this.completeRoom();
-          }
+    if (this.waveQueue > 0) {
+      if (this.zombies.length < this.maxAlive()) {
+        this.spawnTimer -= dt;
+        if (this.spawnTimer <= 0) {
+          this.spawnBatch(room);
+          this.spawnTimer = RUN_CFG.spawnInterval;
         }
       }
       return;
     }
 
-    if (this.roomState === 'cleared') {
-      this.choiceDelay -= dt;
-      if (this.choiceDelay <= 0) this.finishRoom();
+    if (!this.wavesWoken) {
+      this.wavesWoken = true;
+      for (const z of this.zombies) {
+        if (z.dead || z.alert) continue;
+        z.alert = true;
+        z.memoryX = this.player.x;
+        z.memoryY = this.player.y;
+        z.memoryT = 6;
+      }
     }
+
+    if (this.zombies.length > 0) return;
+
+    this.waveGapTimer -= dt;
+    if (this.waveGapTimer <= 0) this.finishWave();
   }
 
-  private beginRoom(): void {
+  private enterRoom(): void {
     const room = this.room;
     if (!room) return;
-    this.roomState = 'active';
+
     this.waveIndex = 0;
     this.level.closeGates(room);
-    this.startWave();
-    this.talk(`房间 ${this.roomIndex + 1} / ${this.level.rooms.length} — 封锁`, 1.5);
+    this.applyModifier();
+    this.seedAmbient(room);
+    this.startWave(0);
+    this.talk(`房间 ${this.roomIndex + 1} / ${this.level.rooms.length} — 封锁`, 1.4);
     this.shake += 6;
+    this.flash = Math.min(0.5, this.flash + 0.18);
   }
 
-  private startWave(): void {
-    const waves = RUN_CFG.waves[Math.min(this.roomIndex, RUN_CFG.waves.length - 1)];
-    this.waveQueue = waves[Math.min(this.waveIndex, waves.length - 1)];
-    this.spawnTimer = 0;
+  private advanceRoom(): void {
+    this.roomIndex++;
+    this.pickups = [];
+    this.hazards = [];
+    this.acids = [];
+    this.bolts = [];
+    this.noises = [];
+    this.bullets = [];
+
+    if (this.roomIndex >= this.level.rooms.length) {
+      this.phase = 'victory';
+      this.endReason = '';
+      this.shake = 8;
+      return;
+    }
+
+    const room = this.room;
+    if (room) {
+      const p = this.player;
+      p.x = room.cx * TILE + TILE / 2;
+      p.y = room.cy * TILE + TILE / 2;
+      p.vx = 0;
+      p.vy = 0;
+      p.dashTimer = 0;
+      p.invuln = Math.max(p.invuln, 0.6);
+      this.camX = clamp(p.x - this.viewW / 2, 0, Math.max(0, this.level.pixelWidth - this.viewW));
+      this.camY = clamp(p.y - this.viewH / 2, 0, Math.max(0, this.level.pixelHeight - this.viewH));
+    }
+    this.enterRoom();
+  }
+
+  private startWave(index: number): void {
+    this.waveIndex = index;
+    this.roomState = 'active';
+    this.wavesWoken = false;
+
+    const counts = RUN_CFG.waves[Math.min(this.roomIndex, RUN_CFG.waves.length - 1)];
+    let count = counts[Math.min(index, counts.length - 1)];
+    if (this.modifier?.id === 'horde') count = Math.round(count * 1.4);
+
+    this.waveQueue = count;
+    this.spawnTimer = RUN_CFG.prepTime;
     this.waveGapTimer = RUN_CFG.waveGap;
   }
 
-  private completeRoom(): void {
-    this.roomState = 'cleared';
-    this.level.clearGates();
-    this.choiceDelay = RUN_CFG.choiceDelay;
-    this.talk('房间清空', 1.1);
-  }
+  private finishWave(): void {
+    const lastWave = this.waveIndex + 1 >= RUN_CFG.wavesPerRoom;
+    const lastRoom = this.roomIndex >= this.level.rooms.length - 1;
 
-  private finishRoom(): void {
-    if (this.roomIndex >= this.level.rooms.length - 1) {
+    if (lastWave && lastRoom) {
       this.phase = 'victory';
       this.endReason = '';
+      this.shake = 8;
+      this.flash = Math.min(0.6, this.flash + 0.25);
       return;
     }
+
+    this.roomState = 'cleared';
+    this.pendingAfterChoice = lastWave ? 'room' : 'wave';
+    this.talk(lastWave ? '房间清空' : `第 ${this.waveIndex + 1} 波清空`, 1.0);
     this.offerUpgrades();
   }
 
@@ -314,17 +392,21 @@ export class World {
     this.applyUpgrade(upgrade);
     this.upgrades.push(upgrade);
     this.offered = [];
-    this.roomIndex++;
-    this.roomState = 'idle';
     this.phase = 'play';
-    this.talk(`前往 房间 ${this.roomIndex + 1}`, 1.6);
+
+    if (this.pendingAfterChoice === 'wave') {
+      this.startWave(this.waveIndex + 1);
+      this.talk(`第 ${this.waveIndex + 1} 波`, 1.0);
+    } else {
+      this.advanceRoom();
+    }
   }
 
   private applyUpgrade(upgrade: UpgradeDef): void {
     const p = this.player;
     switch (upgrade.id) {
       case 'damage':
-        p.damageMul *= 1.22;
+        p.damageMul *= 1.25;
         break;
       case 'firerate':
         p.fireRateMul *= 0.82;
@@ -357,6 +439,27 @@ export class World {
         break;
       case 'purity':
         p.infectionGainMul *= 0.55;
+        break;
+      case 'scavenger':
+        p.scavenger += 0.18;
+        break;
+      case 'slow':
+        p.slowHit += 1;
+        break;
+      case 'arc':
+        p.arc += 2;
+        break;
+      case 'thorns':
+        p.thorns += 30;
+        break;
+      case 'dashBlast':
+        p.dashBlast += 1;
+        break;
+      case 'explosive':
+        p.explosive += 1;
+        break;
+      case 'berserk':
+        p.berserk += 1;
         break;
       case 'infectionCap':
         p.maxInfection += 40;
@@ -407,6 +510,11 @@ export class World {
       p.dashDirY = dy;
       p.invuln = Math.max(p.invuln, PLAYER_CFG.dashInvuln);
       this.particles.push(new Particle(p.x, p.y, 0, 0, 0.3, 46, '#79f6ff', 'ring', 0));
+
+      if (p.dashBlast > 0) {
+        this.blast(p.x, p.y, 86 + p.dashBlast * 16, 18 * p.dashBlast, 300, '#79f6ff');
+        this.shake += 5;
+      }
     }
 
     if (p.dashTimer > 0) {
@@ -515,7 +623,11 @@ export class World {
     const angle = p.aim;
     const muzzleX = p.x + Math.cos(angle) * (p.radius + 10);
     const muzzleY = p.y + Math.sin(angle) * (p.radius + 10);
-    const damage = weapon.damage * p.damageMul * (1 + (p.infection / p.maxInfection) * 0.8 * p.infectionBonusMul);
+
+    const infectionRatio = p.infection / p.maxInfection;
+    let damage = weapon.damage * p.damageMul * (1 + infectionRatio * 0.8 * p.infectionBonusMul);
+    if (p.berserk > 0 && p.hp / p.maxHp <= 0.4) damage *= 1.6;
+
     const bulletSpeed = weapon.bulletSpeed * p.bulletSpeedMul;
     const life = (weapon.range * p.rangeMul) / bulletSpeed;
     const spread = weapon.spread * p.spreadMul;
@@ -542,7 +654,7 @@ export class World {
     p.vy -= Math.sin(angle) * weapon.knockback * 0.45;
     this.shake += weapon.shake;
     this.flash = Math.min(0.35, this.flash + weapon.shake * 0.012);
-    this.addNoise(muzzleX, muzzleY, weapon.noiseRadius);
+    this.addNoise(muzzleX, muzzleY, weapon.noiseRadius * this.noiseMul);
   }
 
   private addNoise(x: number, y: number, r: number): void {
@@ -590,9 +702,52 @@ export class World {
     const k = b.knockback * (1 - z.def.knockResist);
     z.vx += Math.cos(a) * k;
     z.vy += Math.sin(a) * k;
+    if (this.player.slowHit > 0) z.slowT = Math.max(z.slowT, 1.5);
     this.spawnSparks(b.x, b.y, z.def.color, 5);
     this.spawnBlood(b.x, b.y, 3, z.def.color);
     if (z.hp <= 0) this.killZombie(z);
+
+    if (this.player.arc > 0) this.arcZap(z, b.damage * 0.3);
+    if (this.player.explosive > 0) {
+      this.blast(b.x, b.y, 58 + this.player.explosive * 10, b.damage * 0.5, 90, '#ffb347', z);
+    }
+  }
+
+  private arcZap(from: Zombie, damage: number): void {
+    const targets = this.zombies
+      .filter((o) => o !== from && !o.dead && dist(o.x, o.y, from.x, from.y) < 210)
+      .sort((a, b) => dist(a.x, a.y, from.x, from.y) - dist(b.x, b.y, from.x, from.y))
+      .slice(0, Math.max(1, Math.round(this.player.arc)));
+
+    for (const t of targets) {
+      this.bolts.push({ x1: from.x, y1: from.y, x2: t.x, y2: t.y, life: 0.14, maxLife: 0.14 });
+      t.hp -= damage;
+      t.hitFlash = 0.14;
+      if (t.hp <= 0) this.killZombie(t);
+    }
+  }
+
+  private blast(x: number, y: number, radius: number, damage: number, knock: number, color: string, exclude?: Zombie): void {
+    this.particles.push(new Particle(x, y, 0, 0, 0.32, radius * 0.8, color, 'ring', 0));
+    for (let i = 0; i < 8; i++) {
+      const a = rand(0, TAU);
+      const sp = rand(60, 240);
+      this.particles.push(new Particle(x, y, Math.cos(a) * sp, Math.sin(a) * sp, rand(0.15, 0.3), rand(2, 4), color, 'spark', 6));
+    }
+
+    for (const z of this.zombies) {
+      if (z.dead || z === exclude) continue;
+      const d = dist(x, y, z.x, z.y);
+      if (d > radius + z.radius) continue;
+      const falloff = 1 - d / (radius + z.radius);
+      z.hp -= damage * falloff;
+      z.hitFlash = 0.16;
+      const a = Math.atan2(z.y - y, z.x - x);
+      const k = knock * (1 - z.def.knockResist);
+      z.vx += Math.cos(a) * k;
+      z.vy += Math.sin(a) * k;
+      if (z.hp <= 0) this.killZombie(z);
+    }
   }
 
   private killZombie(z: Zombie): void {
@@ -602,19 +757,22 @@ export class World {
     this.spawnBlood(z.x, z.y, 12, z.def.color);
     this.particles.push(new Particle(z.x, z.y, 0, 0, 0.45, z.radius * 1.4, z.def.color, 'ring', 0));
 
-    if (this.player.lifesteal > 0) {
-      this.player.hp = Math.min(this.player.maxHp, this.player.hp + this.player.lifesteal);
-    }
+    const p = this.player;
+    if (p.lifesteal > 0) p.hp = Math.min(p.maxHp, p.hp + p.lifesteal);
 
-    if (z.kind === 'bloater') {
-      this.explode(z.x, z.y, 150, 22, 20);
-    }
+    const cap = p.maxInfection * PLAYER_CFG.infectionKillCap;
+    if (p.infection < cap) p.infection = Math.min(cap, p.infection + PLAYER_CFG.infectionPerKill);
 
-    if (Math.random() < 0.12) {
-      const pool: PickupKind[] =
-        this.player.infection > this.player.maxInfection * 0.55
-          ? ['purifier', 'purifier', 'medkit', 'damage', 'speed']
-          : ['medkit', 'purifier', 'damage', 'speed'];
+    if (z.kind === 'bloater') this.explode(z.x, z.y, 150, 22, 20);
+
+    const chance = Math.min(0.6, 0.12 * this.dropMul + p.scavenger);
+    if (z.elite) {
+      const kind: PickupKind = p.infection > p.maxInfection * 0.5 ? 'purifier' : 'medkit';
+      this.pickups.push(new Pickup(z.x, z.y, kind));
+      this.texts.push(new FloatText(z.x, z.y - 26, '精英击破', '#ffd166', 13));
+      this.shake += 5;
+    } else if (Math.random() < chance) {
+      const pool: PickupKind[] = ['medkit', 'purifier', 'damage', 'speed'];
       this.pickups.push(new Pickup(z.x, z.y, pool[Math.floor(Math.random() * pool.length)]));
     }
   }
@@ -679,6 +837,7 @@ export class World {
       const def = z.def;
       z.attackCd = Math.max(0, z.attackCd - dt);
       z.hitFlash = Math.max(0, z.hitFlash - dt * 5);
+      z.slowT = Math.max(0, z.slowT - dt);
       z.bob += dt * (2 + def.speed * 0.02);
 
       const dp = dist(z.x, z.y, p.x, p.y);
@@ -701,7 +860,7 @@ export class World {
               z.alert = true;
               z.memoryX = n.x;
               z.memoryY = n.y;
-              z.memoryT = 2.5;
+              z.memoryT = 3;
               break;
             }
           }
@@ -718,7 +877,16 @@ export class World {
         z.windup -= dt;
         if (z.windup <= 0) {
           const reach = def.attackRange + p.radius + 8;
-          if (dist(z.x, z.y, p.x, p.y) <= reach) this.damagePlayer(def.damage, def.infection, z.x, z.y);
+          if (dist(z.x, z.y, p.x, p.y) <= reach) {
+            const vulnerable = p.invuln <= 0 && this.phase === 'play';
+            this.damagePlayer(def.damage, def.infection, z.x, z.y);
+            if (vulnerable && p.thorns > 0) {
+              z.hp -= p.thorns;
+              z.hitFlash = 0.16;
+              this.spawnSparks(z.x, z.y, '#ffd166', 4);
+              if (z.hp <= 0) this.killZombie(z);
+            }
+          }
           this.particles.push(new Particle(z.x, z.y, 0, 0, 0.24, z.radius * 1.8, def.color, 'ring', 0));
         }
       } else {
@@ -747,6 +915,8 @@ export class World {
         dirX /= dirLen;
         dirY /= dirLen;
 
+        const slow = z.slowT > 0 ? 0.6 : 1;
+
         if (def.ranged && sees) {
           if (dp < 210) {
             dirX = -dirX;
@@ -755,7 +925,7 @@ export class World {
             dirX = 0;
             dirY = 0;
           }
-          speed = def.speed;
+          speed = def.speed * this.zombieSpeedMul * slow;
           if (z.attackCd <= 0 && dp < def.attackRange) {
             const a = Math.atan2(p.y - z.y, p.x - z.x);
             this.acids.push(new Acid(z.x + Math.cos(a) * 16, z.y + Math.sin(a) * 16, Math.cos(a) * 300, Math.sin(a) * 300));
@@ -769,7 +939,7 @@ export class World {
             z.attackCd = def.attackCd + def.windup;
           }
         } else {
-          speed = def.speed * (z.alert ? 1 : 0.5);
+          speed = def.speed * this.zombieSpeedMul * slow * (z.alert ? 1 : 0.5);
         }
 
         moveX = dirX * speed;
@@ -829,6 +999,16 @@ export class World {
     this.acids = this.acids.filter((a) => !a.dead);
   }
 
+  private updateHazards(dt: number): void {
+    if (this.hazards.length === 0) return;
+    const p = this.player;
+    for (const h of this.hazards) {
+      h.pulse += dt * 2.2;
+      if (dist(h.x, h.y, p.x, p.y) > h.r * 0.82) continue;
+      p.infection = Math.min(p.maxInfection * 0.995, p.infection + 15 * p.infectionGainMul * dt);
+    }
+  }
+
   private updatePickups(dt: number): void {
     const p = this.player;
     for (const item of this.pickups) {
@@ -878,6 +1058,9 @@ export class World {
       t.y -= dt * 26;
     }
     this.texts = this.texts.filter((t) => t.life > 0);
+
+    for (const b of this.bolts) b.life -= dt;
+    this.bolts = this.bolts.filter((b) => b.life > 0);
   }
 
   private updateNoises(dt: number): void {
@@ -885,27 +1068,141 @@ export class World {
     this.noises = this.noises.filter((n) => n.life > 0);
   }
 
-  private spawnZombieInRoom(room: Room): void {
-    const p = this.player;
-    let x = room.cx * 48;
-    let y = room.cy * 48;
-    for (let i = 0; i < 40; i++) {
-      const point = this.level.randomPointInRoom(room, 1);
-      if (dist(point.x, point.y, p.x, p.y) > 190) {
-        x = point.x;
-        y = point.y;
-        break;
-      }
-      x = point.x;
-      y = point.y;
-    }
+  private spawnBatch(room: Room): void {
+    const batch = RUN_CFG.spawnBatch[Math.min(this.roomIndex, RUN_CFG.spawnBatch.length - 1)];
+    const n = Math.max(1, Math.min(batch, this.waveQueue, this.maxAlive() - this.zombies.length));
+    for (let i = 0; i < n; i++) this.spawnZombie(room, true);
+    this.waveQueue -= n;
+  }
+
+  private spawnZombie(room: Room, alerted: boolean): void {
     const kind = this.pickKind();
-    const z = new Zombie(kind, ZOMBIE_TYPES[kind], x, y);
-    z.alert = true;
-    z.memoryX = p.x;
-    z.memoryY = p.y;
+    const point = this.spawnPoint(room);
+    const z = new Zombie(kind, ZOMBIE_TYPES[kind], point.x, point.y);
+
+    if (alerted) {
+      z.alert = true;
+      z.memoryX = this.player.x;
+      z.memoryY = this.player.y;
+      z.memoryT = 6;
+    }
+    if (this.zombieHpMul !== 1) z.hp = Math.max(1, Math.round(z.hp * this.zombieHpMul));
+    if (alerted && this.eliteChance > 0 && kind !== 'bloater' && Math.random() < this.eliteChance) this.makeElite(z);
+
     this.zombies.push(z);
-    this.particles.push(new Particle(x, y, 0, 0, 0.5, 30, ZOMBIE_TYPES[kind].color, 'ring', 0));
+    this.particles.push(new Particle(z.x, z.y, 0, 0, 0.5, z.radius * 2.2, z.def.color, 'ring', 0));
+  }
+
+  private makeElite(z: Zombie): void {
+    z.elite = true;
+    z.radius *= 1.45;
+    z.hp = Math.round(z.hp * 3.4);
+    z.def = {
+      ...z.def,
+      damage: Math.round(z.def.damage * 1.35),
+      infection: Math.round(z.def.infection * 1.6),
+      speed: z.def.speed * 0.9,
+    };
+  }
+
+  /** 从玩家周围环形方位刷出，形成合围而不是远处零散点 */
+  private spawnPoint(room: Room): { x: number; y: number } {
+    const rect = this.level.roomRect(room);
+    for (let i = 0; i < 26; i++) {
+      const a = rand(0, TAU);
+      const r = rand(300, 520);
+      const x = this.player.x + Math.cos(a) * r;
+      const y = this.player.y + Math.sin(a) * r;
+      if (x < rect.x + 26 || x > rect.x + rect.w - 26 || y < rect.y + 26 || y > rect.y + rect.h - 26) continue;
+      if (this.level.isSolidAt(x, y)) continue;
+      return { x, y };
+    }
+    return this.level.randomPointInRoom(room, 1);
+  }
+
+  private seedAmbient(room: Room): void {
+    const counts = RUN_CFG.waves[Math.min(this.roomIndex, RUN_CFG.waves.length - 1)];
+    let n = Math.round(counts[0] * RUN_CFG.ambientRatio);
+    if (this.modifier?.id === 'horde') n = Math.round(n * 1.4);
+
+    for (let i = 0; i < n; i++) {
+      let point = this.level.randomPointInRoom(room, 1);
+      for (let t = 0; t < 12; t++) {
+        const candidate = this.level.randomPointInRoom(room, 1);
+        if (dist(candidate.x, candidate.y, this.player.x, this.player.y) > 220) {
+          point = candidate;
+          break;
+        }
+      }
+      const kind = this.pickKind();
+      const z = new Zombie(kind, ZOMBIE_TYPES[kind], point.x, point.y);
+      if (this.zombieHpMul !== 1) z.hp = Math.max(1, Math.round(z.hp * this.zombieHpMul));
+      this.zombies.push(z);
+    }
+  }
+
+  private applyModifier(): void {
+    const room = this.room;
+    this.modifier = this.modifierPool[this.roomIndex % this.modifierPool.length] ?? null;
+    this.zombieSpeedMul = 1;
+    this.zombieHpMul = 1;
+    this.noiseMul = 1;
+    this.lightMul = 1;
+    this.eliteChance = 0;
+    this.dropMul = 1;
+    this.hazards = [];
+
+    const m = this.modifier;
+    if (!m || !room) return;
+
+    switch (m.id) {
+      case 'frenzy':
+        this.zombieSpeedMul = 1.2;
+        break;
+      case 'elite':
+        this.eliteChance = 0.22;
+        break;
+      case 'blackout':
+        this.lightMul = 0.55;
+        break;
+      case 'hollow':
+        this.zombieHpMul = 0.65;
+        this.zombieSpeedMul = 1.15;
+        break;
+      case 'armory':
+        this.player.mags = this.player.mags.map((_, i) => this.maxMag(i));
+        this.dropMul = 1.6;
+        this.seedArmoryCrates(room);
+        break;
+      case 'quiet':
+        this.noiseMul = 0.5;
+        break;
+      case 'leak':
+        this.seedHazards(room);
+        break;
+    }
+  }
+
+  private seedHazards(room: Room): void {
+    for (let i = 0; i < 4; i++) {
+      let point = this.level.randomPointInRoom(room, 1);
+      for (let t = 0; t < 10; t++) {
+        const candidate = this.level.randomPointInRoom(room, 1);
+        if (dist(candidate.x, candidate.y, this.player.x, this.player.y) > 160) {
+          point = candidate;
+          break;
+        }
+      }
+      this.hazards.push(new Hazard(point.x, point.y, rand(54, 86)));
+    }
+  }
+
+  private seedArmoryCrates(room: Room): void {
+    const kinds: PickupKind[] = ['medkit', 'purifier', 'damage'];
+    for (let i = 0; i < 3; i++) {
+      const point = this.level.randomPointInRoom(room, 1);
+      this.pickups.push(new Pickup(point.x, point.y, kinds[i % kinds.length]));
+    }
   }
 
   private pickKind(): ZombieKind {
@@ -927,10 +1224,6 @@ export class World {
     if (r < 0.74) return 'spitter';
     if (r < 0.9) return 'brute';
     return 'bloater';
-  }
-
-  private insideRect(x: number, y: number, r: { x: number; y: number; w: number; h: number }, margin: number): boolean {
-    return x > r.x + margin && x < r.x + r.w - margin && y > r.y + margin && y < r.y + r.h - margin;
   }
 
   private updateCamera(dt: number): void {
