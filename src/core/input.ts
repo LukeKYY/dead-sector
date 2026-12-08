@@ -3,6 +3,7 @@ export class Input {
   private pressed = new Set<string>();
   mouseX = 0;
   mouseY = 0;
+  mouseMoved = false;
   mouseDown = false;
   mouseJustPressed = false;
   private canvas: HTMLCanvasElement;
@@ -29,6 +30,7 @@ export class Input {
       const rect = this.canvas.getBoundingClientRect();
       this.mouseX = e.clientX - rect.left;
       this.mouseY = e.clientY - rect.top;
+      this.mouseMoved = true;
     };
 
     window.addEventListener('mousemove', updateMouse);

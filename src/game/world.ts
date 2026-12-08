@@ -15,9 +15,12 @@ import { Level, type Room } from './level';
 import { Player, Zombie, Bullet, Acid, Pickup, Particle, FloatText, Hazard, type PickupKind } from './entities';
 import type { Input } from '../core/input';
 import { clamp, damp, dist, rand, TAU } from '../core/math';
-import { cardRect, pointInCard } from '../ui/cardLayout';
+import { cardRect, pauseButtonRect, pointInCard, pointInRect } from '../ui/cardLayout';
 
-export type Phase = 'title' | 'play' | 'choice' | 'dead' | 'victory';
+export type Phase = 'title' | 'play' | 'choice' | 'paused' | 'dead' | 'victory';
+
+/** 自动开火只在这个锥形范围内锁定目标，枪口方向完全由鼠标决定 */
+const AIM_TOLERANCE = 0.3;
 
 type RoomState = 'active' | 'cleared';
 
@@ -217,10 +220,20 @@ export class World {
       return;
     }
 
+    if (this.phase === 'paused') {
+      this.handlePause(input);
+      return;
+    }
+
     if (this.phase !== 'play') {
       this.updateParticles(dt);
       this.flash = Math.max(0, this.flash - dt * 2);
       if (input.justPressed('KeyR') || input.justPressed('Space')) this.startRun();
+      return;
+    }
+
+    if (input.justPressed('Escape')) {
+      this.phase = 'paused';
       return;
     }
 
@@ -402,6 +415,28 @@ export class World {
     }
   }
 
+  private handlePause(input: Input): void {
+    if (input.justPressed('Escape')) {
+      this.phase = 'play';
+      return;
+    }
+    if (!input.mouseJustPressed) return;
+
+    if (pointInRect(input.mouseX, input.mouseY, pauseButtonRect(0, this.viewW, this.viewH))) {
+      this.phase = 'play';
+      return;
+    }
+    if (pointInRect(input.mouseX, input.mouseY, pauseButtonRect(1, this.viewW, this.viewH))) {
+      this.returnToTitle();
+    }
+  }
+
+  private returnToTitle(): void {
+    this.level = new Level();
+    this.setupRun();
+    this.phase = 'title';
+  }
+
   private applyUpgrade(upgrade: UpgradeDef): void {
     const p = this.player;
     switch (upgrade.id) {
@@ -558,33 +593,21 @@ export class World {
     if (input.justPressed('KeyR')) this.startReload();
 
     const weapon = WEAPONS[p.weaponIndex];
-    const manual = input.mouseDown;
-
-    if (manual) {
-      p.aim = Math.atan2(input.mouseY + this.camY - p.y, input.mouseX + this.camX - p.x);
-    } else if (this.autoFire) {
-      const target = this.findTarget(weapon.range * p.rangeMul);
-      if (target) p.aim = Math.atan2(target.y - p.y, target.x - p.x);
-    }
+    if (input.mouseMoved) p.aim = Math.atan2(input.mouseY + this.camY - p.y, input.mouseX + this.camX - p.x);
 
     const canShoot = p.reloadTimer <= 0 && p.fireCd <= 0;
-    if (manual && canShoot) {
+    const locked = this.autoFire && this.findTarget(weapon.range * p.rangeMul, p.aim, AIM_TOLERANCE) !== null;
+
+    if (canShoot && (input.mouseDown || locked)) {
       if (p.mags[p.weaponIndex] <= 0) this.startReload();
       else this.shoot();
-    } else if (this.autoFire && !manual) {
-      const target = this.findTarget(weapon.range * p.rangeMul);
-      if (target) {
-        if (canShoot) {
-          if (p.mags[p.weaponIndex] <= 0) this.startReload();
-          else this.shoot();
-        }
-      } else if (p.mags[p.weaponIndex] <= 0 && canShoot) {
-        this.startReload();
-      }
+    } else if (canShoot && this.autoFire && !input.mouseDown && p.mags[p.weaponIndex] <= 0) {
+      this.startReload();
     }
   }
 
-  private findTarget(maxRange: number): Zombie | null {
+  /** 自动开火只在准星锥形范围内找目标，射击方向始终是鼠标方向 */
+  private findTarget(maxRange: number, aim: number, tolerance: number): Zombie | null {
     const p = this.player;
     let best: Zombie | null = null;
     let bestDist = maxRange;
@@ -592,6 +615,10 @@ export class World {
       if (z.dead) continue;
       const d = dist(p.x, p.y, z.x, z.y);
       if (d >= bestDist) continue;
+      const angle = Math.atan2(z.y - p.y, z.x - p.x);
+      let diff = Math.abs(angle - aim);
+      if (diff > Math.PI) diff = TAU - diff;
+      if (diff > tolerance) continue;
       if (!this.level.hasLineOfSight(p.x, p.y, z.x, z.y)) continue;
       bestDist = d;
       best = z;

@@ -1,7 +1,7 @@
 import type { World } from '../game/world';
 import { RARITY_COLOR, RUN_CFG, WEAPONS, type UpgradeDef } from '../game/config';
 import { clamp } from '../core/math';
-import { CARD_H, CARD_W, cardRect, pointInCard } from './cardLayout';
+import { CARD_H, CARD_W, cardRect, pauseButtonRect, pointInCard, pointInRect } from './cardLayout';
 
 const FONT = '"JetBrains Mono", ui-monospace, Consolas, monospace';
 
@@ -76,6 +76,7 @@ export function drawHud(ctx: CanvasRenderingContext2D, world: World, w: number, 
   ctx.restore();
 
   if (world.phase === 'choice') drawCards(ctx, world, w, h, mx, my);
+  else if (world.phase === 'paused') drawPause(ctx, world, w, h, mx, my);
   else if (world.phase === 'play') drawCrosshair(ctx, mx, my);
 }
 
@@ -262,6 +263,39 @@ function drawCrosshair(ctx: CanvasRenderingContext2D, x: number, y: number): voi
   ctx.restore();
 }
 
+function drawPause(ctx: CanvasRenderingContext2D, world: World, w: number, h: number, mx: number, my: number): void {
+  ctx.fillStyle = 'rgba(4,6,10,0.78)';
+  ctx.fillRect(0, 0, w, h);
+
+  const cx = w / 2;
+  label(ctx, '暂停', cx, h * 0.5 - 96, 34, '#d8fdff', 'center', 700);
+  label(
+    ctx,
+    `房间 ${world.roomIndex + 1} / ${world.level.rooms.length}   波次 ${world.waveIndex + 1} / ${RUN_CFG.wavesPerRoom}   清除 ${world.kills}`,
+    cx,
+    h * 0.5 - 66,
+    11,
+    'rgba(121,246,255,0.55)',
+    'center',
+    500,
+  );
+
+  const texts = ['回到游戏', '回到主界面'];
+  for (let i = 0; i < texts.length; i++) {
+    const r = pauseButtonRect(i, w, h);
+    const hover = pointInRect(mx, my, r);
+
+    ctx.fillStyle = hover ? 'rgba(121,246,255,0.14)' : 'rgba(255,255,255,0.04)';
+    ctx.fillRect(r.x, r.y, r.w, r.h);
+    ctx.strokeStyle = hover ? '#79f6ff' : 'rgba(121,246,255,0.28)';
+    ctx.lineWidth = hover ? 2 : 1;
+    ctx.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+    label(ctx, texts[i], r.x + r.w / 2, r.y + r.h / 2 + 6, 14, hover ? '#eafcff' : 'rgba(216,253,255,0.8)', 'center', 600);
+  }
+
+  label(ctx, 'ESC 继续', cx, h * 0.5 + 118, 10, 'rgba(121,246,255,0.4)', 'center', 500);
+}
+
 function drawCards(ctx: CanvasRenderingContext2D, world: World, w: number, h: number, mx: number, my: number): void {
   ctx.fillStyle = 'rgba(4,6,10,0.82)';
   ctx.fillRect(0, 0, w, h);
@@ -339,9 +373,11 @@ function drawTitle(ctx: CanvasRenderingContext2D, world: World, w: number, h: nu
   const rows: Array<[string, string]> = [
     ['WASD', '移动'],
     ['SHIFT', '冲刺闪避'],
+    ['ESC', '暂停'],
+    ['鼠标', '枪口瞄准'],
     ['1/2/3', '切换武器'],
-    ['F', '自动开火'],
     ['左键', '手动射击'],
+    ['F', '自动开火'],
     ['R', '换弹'],
   ];
   const startX = cx - 190;

@@ -32,5 +32,24 @@ export function cardRect(index: number, screenW: number, screenH: number): CardR
 }
 
 export function pointInCard(px: number, py: number, r: CardRect): boolean {
+  return pointInRect(px, py, r);
+}
+
+export function pointInRect(px: number, py: number, r: CardRect): boolean {
   return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
+}
+
+export const PAUSE_BTN_W = 240;
+export const PAUSE_BTN_H = 46;
+export const PAUSE_BTN_GAP = 14;
+
+/** 暂停菜单按钮，世界层做点击判定、UI 层做绘制，必须共用 */
+export function pauseButtonRect(index: number, screenW: number, screenH: number): CardRect {
+  const totalH = PAUSE_BTN_H * 2 + PAUSE_BTN_GAP;
+  return {
+    x: (screenW - PAUSE_BTN_W) / 2,
+    y: screenH * 0.5 - totalH / 2 + 26 + index * (PAUSE_BTN_H + PAUSE_BTN_GAP),
+    w: PAUSE_BTN_W,
+    h: PAUSE_BTN_H,
+  };
 }
