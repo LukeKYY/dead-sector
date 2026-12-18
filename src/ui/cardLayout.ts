@@ -53,3 +53,19 @@ export function pauseButtonRect(index: number, screenW: number, screenH: number)
     h: PAUSE_BTN_H,
   };
 }
+
+/** 路线选择的两张卡，居中排列 */
+export function routeRect(index: number, screenW: number, screenH: number): CardRect {
+  const s = cardScale(screenW);
+  const w = CARD_W * s;
+  const h = CARD_H * s;
+  const gap = CARD_GAP * s;
+  const total = w * 2 + gap;
+  const x0 = (screenW - total) / 2;
+  return {
+    x: x0 + index * (w + gap),
+    y: screenH * 0.5 - h / 2 + 26 * s,
+    w,
+    h,
+  };
+}

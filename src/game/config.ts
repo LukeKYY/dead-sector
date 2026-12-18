@@ -1,6 +1,6 @@
 export const TILE = 48;
-export const LEVEL_COLS = 42;
-export const LEVEL_ROWS = 34;
+export const LEVEL_COLS = 48;
+export const LEVEL_ROWS = 36;
 
 export const PLAYER_CFG = {
   radius: 13,
@@ -95,7 +95,7 @@ export const WEAPONS: WeaponDef[] = [
   },
 ];
 
-export type ZombieKind = 'walker' | 'runner' | 'brute' | 'spitter' | 'bloater';
+export type ZombieKind = 'walker' | 'runner' | 'brute' | 'spitter' | 'bloater' | 'summoner' | 'shielder' | 'bomber' | 'boss';
 
 export interface ZombieDef {
   name: string;
@@ -189,17 +189,77 @@ export const ZOMBIE_TYPES: Record<ZombieKind, ZombieDef> = {
     knockResist: 0.3,
     ranged: false,
   },
+  summoner: {
+    name: '召唤者',
+    hp: 66,
+    speed: 76,
+    radius: 14,
+    damage: 6,
+    infection: 5,
+    color: '#c084ff',
+    sight: 760,
+    attackRange: 320,
+    attackCd: 4.6,
+    windup: 0.55,
+    knockResist: 0,
+    ranged: true,
+  },
+  shielder: {
+    name: '护盾者',
+    hp: 120,
+    speed: 96,
+    radius: 16,
+    damage: 14,
+    infection: 6,
+    color: '#6fa8ff',
+    sight: 540,
+    attackRange: 28,
+    attackCd: 1.0,
+    windup: 0.42,
+    knockResist: 0.35,
+    ranged: false,
+  },
+  bomber: {
+    name: '自爆者',
+    hp: 44,
+    speed: 172,
+    radius: 12,
+    damage: 34,
+    infection: 12,
+    color: '#ff6b3d',
+    sight: 720,
+    attackRange: 40,
+    attackCd: 0,
+    windup: 0.9,
+    knockResist: 0,
+    ranged: false,
+  },
+  boss: {
+    name: '屠夫',
+    hp: 2400,
+    speed: 106,
+    radius: 34,
+    damage: 32,
+    infection: 16,
+    color: '#ff2d55',
+    sight: 1400,
+    attackRange: 62,
+    attackCd: 1.4,
+    windup: 0.5,
+    knockResist: 0.95,
+    ranged: false,
+  },
 };
 
 export const RUN_CFG = {
   rooms: 4,
-  wavesPerRoom: 3,
-  /** 每间房的三波数量 */
+  wavesPerRoom: 4,
+  /** 每间房的波次数量 */
   waves: [
-    [10, 13, 16],
-    [13, 16, 19],
-    [16, 19, 23],
-    [19, 23, 27],
+    [10, 12, 14, 16],
+    [13, 15, 17, 19],
+    [16, 18, 21, 23],
+    [19, 22, 25, 27],
   ],
   /** 同屏上限，按房间递进 */
   maxAlive: [16, 20, 24, 28],
@@ -234,13 +294,19 @@ export type UpgradeId =
   | 'thorns'
   | 'dashBlast'
   | 'berserk'
-  | 'scavenger';
+  | 'scavenger'
+  | 'glassCannon'
+  | 'frenzyRounds'
+  | 'heavyMag'
+  | 'silentHunt';
 
 export interface UpgradeDef {
   id: UpgradeId;
   name: string;
   desc: string;
   rarity: UpgradeRarity;
+  /** 带负面代价的高风险强化 */
+  risk?: boolean;
 }
 
 export const UPGRADES: UpgradeDef[] = [
@@ -263,6 +329,10 @@ export const UPGRADES: UpgradeDef[] = [
   { id: 'berserk', name: '濒死狂暴', desc: '生命低于 40% 时伤害 +60%', rarity: 'epic' },
   { id: 'infectionCap', name: '病毒适应', desc: '感染上限 +40，感染增伤 +40%', rarity: 'epic' },
   { id: 'lifesteal', name: '嗜血', desc: '每次击杀回复 3 点生命', rarity: 'epic' },
+  { id: 'glassCannon', name: '玻璃炮', desc: '伤害 +50%，最大生命 -40', rarity: 'epic', risk: true },
+  { id: 'frenzyRounds', name: '狂血弹', desc: '伤害 +40%，移速 -25%', rarity: 'rare', risk: true },
+  { id: 'heavyMag', name: '重型弹匣', desc: '弹匣 +100%，换弹速度 -45%', rarity: 'rare', risk: true },
+  { id: 'silentHunt', name: '静默猎杀', desc: '噪音 -70%，伤害 -25%', rarity: 'rare', risk: true },
 ];
 
 export const RARITY_COLOR: Record<UpgradeRarity, string> = {
@@ -283,6 +353,58 @@ export interface RoomModifier {
   desc: string;
   tone: 'danger' | 'boon';
 }
+
+/** 两张卡同时持有时触发的协同效果 */
+export interface SynergyDef {
+  id: string;
+  name: string;
+  desc: string;
+  requires: UpgradeId[];
+}
+
+export const SYNERGIES: SynergyDef[] = [
+  { id: 'cryoArc', name: '冰雷风暴', desc: '电弧同时冻结目标', requires: ['slow', 'arc'] },
+  { id: 'shatter', name: '碎裂弹', desc: '爆炸范围附带减速', requires: ['explosive', 'slow'] },
+  { id: 'thornCharge', name: '荆棘冲锋', desc: '冲刺冲击波伤害翻倍', requires: ['thorns', 'dashBlast'] },
+  { id: 'bloodRage', name: '血怒', desc: '残血击杀额外回复 4 生命', requires: ['lifesteal', 'berserk'] },
+  { id: 'overload', name: '过载弹幕', desc: '换弹速度额外 +50%', requires: ['firerate', 'magazine'] },
+  { id: 'hollowPoint', name: '空尖弹', desc: '对精英与护盾者伤害 +60%', requires: ['pierce', 'damage'] },
+];
+
+export type RouteId = 'armory' | 'clinic' | 'elite' | 'cursed';
+
+export interface RouteDef {
+  id: RouteId;
+  name: string;
+  desc: string;
+  tone: 'boon' | 'danger';
+}
+
+export const ROUTES: RouteDef[] = [
+  { id: 'armory', name: '军械库', desc: '进入时补满弹药，房间内额外掉落 3 份补给', tone: 'boon' },
+  { id: 'clinic', name: '医疗站', desc: '进入时回复 40% 最大生命', tone: 'boon' },
+  { id: 'elite', name: '精英房', desc: '敌人数量 +25%，但补给掉落率 +80%', tone: 'danger' },
+  { id: 'cursed', name: '诅咒房', desc: '词条必定为危险词条，换一张免费强化', tone: 'danger' },
+];
+
+/** 感染值主动技能 */
+export const SKILL_CFG = {
+  shockwave: { cost: 30, cd: 2.6, radius: 200, damage: 80, knock: 460 },
+  heal: { cost: 22, cd: 3.4, heal: 36 },
+};
+
+/** 房间内可交互的战场道具 */
+export const ENV_CFG = {
+  barrelsPerRoom: [2, 3, 3, 4],
+  barrelHp: 30,
+  barrelRadius: 15,
+  barrelBlastRadius: 155,
+  barrelDamage: 62,
+  gridsPerRoom: 1,
+  gridDamage: 18,
+  shutterTtl: 5,
+  shutterCd: 22,
+};
 
 /** 每间房抽一条改造词条，让每局的房间规则不同 */
 export const ROOM_MODIFIERS: RoomModifier[] = [

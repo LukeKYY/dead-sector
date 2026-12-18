@@ -72,6 +72,13 @@ export class Zombie {
   alert = false;
   elite = false;
   slowT = 0;
+  facing = 0;
+  /** >0 表示护盾被击破，处于易伤状态 */
+  shieldT = 0;
+  /** 召唤 / Boss 技能计时 */
+  specialT = 0;
+  /** 自爆者引信倒计时，>0 时开始闪烁 */
+  fuse = 0;
   memoryX = 0;
   memoryY = 0;
   memoryT = 0;
@@ -161,6 +168,57 @@ export class Hazard {
     this.x = x;
     this.y = y;
     this.r = r;
+  }
+}
+
+/** 可被打爆的油桶，连锁爆炸 */
+export class Barrel {
+  x: number;
+  y: number;
+  r = 15;
+  hp: number;
+  dead = false;
+  flash = 0;
+
+  constructor(x: number, y: number, hp: number) {
+    this.x = x;
+    this.y = y;
+    this.hp = hp;
+  }
+}
+
+/** 周期性通电的地面电网，踩上去双方都受伤 */
+export class Grid {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  cycle = 3.6;
+  timer: number;
+  on = false;
+
+  constructor(x: number, y: number, w: number, h: number) {
+    this.x = x;
+    this.y = y;
+    this.w = w;
+    this.h = h;
+    this.timer = 1.2;
+  }
+}
+
+/** Boss 的扩散冲击环，只对玩家判定一次 */
+export class Shockwave {
+  x: number;
+  y: number;
+  r = 20;
+  maxR = 420;
+  speed = 460;
+  damaged = false;
+  dead = false;
+
+  constructor(x: number, y: number) {
+    this.x = x;
+    this.y = y;
   }
 }
 

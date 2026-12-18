@@ -85,13 +85,17 @@ export class Renderer {
     if (this.levelCanvas) ctx.drawImage(this.levelCanvas, 0, 0);
 
     this.drawRoom(world);
+    this.drawGrids(world);
     this.drawHazards(world);
     this.drawPickups(world);
+    this.drawBarrels(world);
     this.drawZombies(world);
     this.drawAcids(world);
     this.drawPlayer(world);
     this.drawBullets(world);
     this.drawBolts(world);
+    this.drawShockwaves(world);
+    this.drawShutters(world);
     this.drawNoises(world);
     this.drawParticles(world);
     this.drawTexts(world);
@@ -283,6 +287,78 @@ export class Renderer {
     }
   }
 
+  private drawGrids(world: World): void {
+    const { ctx } = this;
+    const pulse = 0.5 + 0.5 * Math.sin(performance.now() / 110);
+
+    for (const g of world.grids) {
+      const on = g.on;
+      ctx.fillStyle = on ? `rgba(120,220,255,${0.08 + pulse * 0.1})` : 'rgba(90,140,165,0.04)';
+      ctx.fillRect(g.x, g.y, g.w, g.h);
+      ctx.strokeStyle = on ? `rgba(150,240,255,${0.5 + pulse * 0.35})` : 'rgba(90,150,180,0.22)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(g.x + 1, g.y + 1, g.w - 2, g.h - 2);
+
+      ctx.strokeStyle = on ? `rgba(150,240,255,${0.22 + pulse * 0.2})` : 'rgba(90,150,180,0.1)';
+      ctx.lineWidth = 1;
+      for (let i = 1; i < 4; i++) {
+        ctx.beginPath();
+        ctx.moveTo(g.x + (g.w / 4) * i, g.y + 4);
+        ctx.lineTo(g.x + (g.w / 4) * i, g.y + g.h - 4);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(g.x + 4, g.y + (g.h / 4) * i);
+        ctx.lineTo(g.x + g.w - 4, g.y + (g.h / 4) * i);
+        ctx.stroke();
+      }
+    }
+  }
+
+  private drawBarrels(world: World): void {
+    const { ctx } = this;
+    for (const b of world.barrels) {
+      if (b.dead) continue;
+      this.glow(b.x, b.y, b.r * 2.4, '#ff9b3d', 0.18 + b.flash);
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, TAU);
+      ctx.fillStyle = b.flash > 0.02 ? '#ffd08a' : '#5a3a22';
+      ctx.fill();
+      ctx.strokeStyle = b.flash > 0.02 ? '#ffe6b0' : '#ff9b3d';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(b.x - b.r * 0.6, b.y);
+      ctx.lineTo(b.x + b.r * 0.6, b.y);
+      ctx.strokeStyle = 'rgba(255,155,61,0.55)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+
+  private drawShockwaves(world: World): void {
+    const { ctx } = this;
+    for (const s of world.shockwaves) {
+      const alpha = Math.max(0, 1 - s.r / s.maxR);
+      ctx.strokeStyle = `rgba(255,45,85,${alpha * 0.75})`;
+      ctx.lineWidth = 10 * alpha + 2;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r, 0, TAU);
+      ctx.stroke();
+    }
+  }
+
+  private drawShutters(world: World): void {
+    const { ctx } = this;
+    for (const b of world.level.blockers) {
+      ctx.fillStyle = 'rgba(121,246,255,0.14)';
+      ctx.fillRect(b.x, b.y, b.w, b.h);
+      ctx.strokeStyle = 'rgba(121,246,255,0.85)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2);
+    }
+  }
+
   private drawHazards(world: World): void {
     const { ctx } = this;
     for (const h of world.hazards) {
@@ -436,6 +512,37 @@ export class Renderer {
         ctx.stroke();
       }
       ctx.restore();
+
+      if (z.kind === 'shielder' && z.shieldT <= 0) {
+        ctx.strokeStyle = 'rgba(150,195,255,0.85)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(z.x, z.y, z.radius + 8, z.facing - 1.0, z.facing + 1.0);
+        ctx.stroke();
+      }
+      if (z.kind === 'bomber' && z.fuse > 0) {
+        const k = 1 - z.fuse / Math.max(0.01, def.windup);
+        ctx.strokeStyle = `rgba(255,90,60,${0.45 + 0.45 * Math.sin(performance.now() / 60)})`;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.arc(z.x, z.y, z.radius + 30 * (1 - k), 0, TAU);
+        ctx.stroke();
+      }
+      if (z.kind === 'summoner') {
+        const spin = performance.now() / 500;
+        ctx.strokeStyle = 'rgba(192,132,255,0.6)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(z.x, z.y, z.radius + 9, spin, spin + 2.1);
+        ctx.stroke();
+      }
+      if (z.kind === 'boss') {
+        ctx.strokeStyle = 'rgba(255,45,85,0.6)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(z.x, z.y, z.radius + 12 + Math.sin(performance.now() / 240) * 4, 0, TAU);
+        ctx.stroke();
+      }
     }
   }
 

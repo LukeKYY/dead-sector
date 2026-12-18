@@ -1,23 +1,43 @@
 import {
+  ENV_CFG,
   PLAYER_CFG,
   RARITY_WEIGHT,
   ROOM_MODIFIERS,
+  ROUTES,
   RUN_CFG,
+  SKILL_CFG,
+  SYNERGIES,
   TILE,
   UPGRADES,
   WEAPONS,
   ZOMBIE_TYPES,
   type RoomModifier,
+  type RouteDef,
+  type SynergyDef,
   type UpgradeDef,
+  type UpgradeId,
   type ZombieKind,
 } from './config';
 import { Level, type Room } from './level';
-import { Player, Zombie, Bullet, Acid, Pickup, Particle, FloatText, Hazard, type PickupKind } from './entities';
+import {
+  Player,
+  Zombie,
+  Bullet,
+  Acid,
+  Pickup,
+  Particle,
+  FloatText,
+  Hazard,
+  Barrel,
+  Grid,
+  Shockwave,
+  type PickupKind,
+} from './entities';
 import type { Input } from '../core/input';
 import { clamp, damp, dist, rand, TAU } from '../core/math';
-import { cardRect, pauseButtonRect, pointInCard, pointInRect } from '../ui/cardLayout';
+import { cardRect, pauseButtonRect, pointInCard, pointInRect, routeRect } from '../ui/cardLayout';
 
-export type Phase = 'title' | 'play' | 'choice' | 'paused' | 'dead' | 'victory';
+export type Phase = 'title' | 'play' | 'choice' | 'route' | 'paused' | 'dead' | 'victory';
 
 /** 自动开火只在这个锥形范围内锁定目标，枪口方向完全由鼠标决定 */
 const AIM_TOLERANCE = 0.3;
@@ -53,8 +73,13 @@ export class World {
   noises: NoiseEvent[] = [];
   bolts: Bolt[] = [];
   hazards: Hazard[] = [];
+  barrels: Barrel[] = [];
+  grids: Grid[] = [];
+  shockwaves: Shockwave[] = [];
 
   phase: Phase = 'title';
+  /** 暂停前所处的阶段，恢复时回到这里 */
+  pauseReturn: Phase = 'play';
   endReason = '';
   autoFire = true;
   time = 0;
@@ -67,7 +92,18 @@ export class World {
   spawnTimer = 0;
   waveGapTimer = 0;
   wavesWoken = false;
-  pendingAfterChoice: 'wave' | 'room' = 'wave';
+  pendingAfterChoice: 'wave' | 'room' | 'boss' = 'wave';
+
+  shockCd = 0;
+  healCd = 0;
+  shutterTimer = 0;
+  shutterCd = 0;
+  /** 感染满格后的变异倒计时，降到满格以下会快速回落 */
+  mutationT = 0;
+
+  routeOptions: RouteDef[] = [];
+  pendingRoute: RouteDef | null = null;
+  roomRoute: RouteDef | null = null;
 
   modifier: RoomModifier | null = null;
   private modifierPool: RoomModifier[] = [];
@@ -108,6 +144,31 @@ export class World {
 
   get remaining(): number {
     return this.zombies.length + this.waveQueue;
+  }
+
+  get normalRooms(): number {
+    return RUN_CFG.rooms;
+  }
+
+  get isBossRoom(): boolean {
+    return this.roomIndex >= RUN_CFG.rooms;
+  }
+
+  get boss(): Zombie | null {
+    for (const z of this.zombies) if (z.kind === 'boss' && !z.dead) return z;
+    return null;
+  }
+
+  hasUpgrade(id: UpgradeId): boolean {
+    return this.upgrades.some((u) => u.id === id);
+  }
+
+  get synergyList(): SynergyDef[] {
+    return SYNERGIES.filter((s) => s.requires.every((r) => this.hasUpgrade(r)));
+  }
+
+  hasSynergy(id: string): boolean {
+    return this.synergyList.some((s) => s.id === id);
   }
 
   maxMag(index: number): number {
@@ -175,6 +236,17 @@ export class World {
     this.noises = [];
     this.bolts = [];
     this.hazards = [];
+    this.barrels = [];
+    this.grids = [];
+    this.shockwaves = [];
+    this.shockCd = 0;
+    this.healCd = 0;
+    this.shutterTimer = 0;
+    this.shutterCd = 0;
+    this.mutationT = 0;
+    this.routeOptions = [];
+    this.pendingRoute = null;
+    this.roomRoute = null;
 
     this.time = 0;
     this.kills = 0;
@@ -215,13 +287,24 @@ export class World {
       return;
     }
 
+    if (this.phase === 'paused') {
+      this.handlePause(input);
+      return;
+    }
+
+    if (input.justPressed('Escape')) {
+      this.pauseReturn = this.phase;
+      this.phase = 'paused';
+      return;
+    }
+
     if (this.phase === 'choice') {
       this.handleChoice(input);
       return;
     }
 
-    if (this.phase === 'paused') {
-      this.handlePause(input);
+    if (this.phase === 'route') {
+      this.handleRoute(input);
       return;
     }
 
@@ -229,11 +312,6 @@ export class World {
       this.updateParticles(dt);
       this.flash = Math.max(0, this.flash - dt * 2);
       if (input.justPressed('KeyR') || input.justPressed('Space')) this.startRun();
-      return;
-    }
-
-    if (input.justPressed('Escape')) {
-      this.phase = 'paused';
       return;
     }
 
@@ -248,6 +326,7 @@ export class World {
     this.updateBullets(dt);
     this.updateAcids(dt);
     this.updateZombies(dt);
+    this.updateEnvironment(dt);
     this.updateHazards(dt);
     this.updatePickups(dt);
     this.updateParticles(dt);
@@ -259,6 +338,14 @@ export class World {
   private updateRoom(dt: number): void {
     const room = this.room;
     if (!room || this.roomState !== 'active') return;
+
+    if (this.isBossRoom) {
+      if (!this.boss) {
+        this.waveGapTimer -= dt;
+        if (this.waveGapTimer <= 0) this.winRun();
+      }
+      return;
+    }
 
     if (this.waveQueue > 0) {
       if (this.zombies.length < this.maxAlive()) {
@@ -292,29 +379,50 @@ export class World {
     const room = this.room;
     if (!room) return;
 
-    this.waveIndex = 0;
     this.level.closeGates(room);
+    this.level.blockers = [];
+    this.shutterTimer = 0;
+    this.roomRoute = this.pendingRoute;
+    this.pendingRoute = null;
     this.applyModifier();
+    this.applyRoute(room);
+    this.spawnEnvironment(room);
+
+    if (this.isBossRoom) {
+      this.waveIndex = 0;
+      this.waveQueue = 0;
+      this.roomState = 'active';
+      this.spawnBoss(room);
+      this.talk('高威胁目标：屠夫', 2);
+      this.shake += 10;
+      this.flash = Math.min(0.6, this.flash + 0.3);
+      return;
+    }
+
+    this.waveIndex = 0;
     this.seedAmbient(room);
     this.startWave(0);
-    this.talk(`房间 ${this.roomIndex + 1} / ${this.level.rooms.length} — 封锁`, 1.4);
+    this.talk(`房间 ${this.roomIndex + 1} / ${this.normalRooms} — 封锁`, 1.4);
     this.shake += 6;
     this.flash = Math.min(0.5, this.flash + 0.18);
   }
 
   private advanceRoom(): void {
     this.roomIndex++;
+    this.phase = 'play';
     this.pickups = [];
     this.hazards = [];
     this.acids = [];
     this.bolts = [];
     this.noises = [];
     this.bullets = [];
+    this.barrels = [];
+    this.grids = [];
+    this.shockwaves = [];
+    this.level.blockers = [];
 
     if (this.roomIndex >= this.level.rooms.length) {
-      this.phase = 'victory';
-      this.endReason = '';
-      this.shake = 8;
+      this.winRun();
       return;
     }
 
@@ -341,6 +449,7 @@ export class World {
     const counts = RUN_CFG.waves[Math.min(this.roomIndex, RUN_CFG.waves.length - 1)];
     let count = counts[Math.min(index, counts.length - 1)];
     if (this.modifier?.id === 'horde') count = Math.round(count * 1.4);
+    if (this.roomRoute?.id === 'elite') count = Math.round(count * 1.25);
 
     this.waveQueue = count;
     this.spawnTimer = RUN_CFG.prepTime;
@@ -349,20 +458,26 @@ export class World {
 
   private finishWave(): void {
     const lastWave = this.waveIndex + 1 >= RUN_CFG.wavesPerRoom;
-    const lastRoom = this.roomIndex >= this.level.rooms.length - 1;
+    this.roomState = 'cleared';
 
-    if (lastWave && lastRoom) {
-      this.phase = 'victory';
-      this.endReason = '';
-      this.shake = 8;
-      this.flash = Math.min(0.6, this.flash + 0.25);
+    if (!lastWave) {
+      this.pendingAfterChoice = 'wave';
+      this.talk(`第 ${this.waveIndex + 1} 波清空`, 1.0);
+      this.offerUpgrades();
       return;
     }
 
-    this.roomState = 'cleared';
-    this.pendingAfterChoice = lastWave ? 'room' : 'wave';
-    this.talk(lastWave ? '房间清空' : `第 ${this.waveIndex + 1} 波清空`, 1.0);
+    const lastNormal = this.roomIndex >= this.normalRooms - 1;
+    this.pendingAfterChoice = lastNormal ? 'boss' : 'room';
+    this.talk(lastNormal ? '房间清空 · 前方高威胁' : '房间清空', 1.2);
     this.offerUpgrades();
+  }
+
+  private winRun(): void {
+    this.phase = 'victory';
+    this.endReason = '';
+    this.shake = 8;
+    this.flash = Math.min(0.6, this.flash + 0.25);
   }
 
   private offerUpgrades(): void {
@@ -410,20 +525,53 @@ export class World {
     if (this.pendingAfterChoice === 'wave') {
       this.startWave(this.waveIndex + 1);
       this.talk(`第 ${this.waveIndex + 1} 波`, 1.0);
-    } else {
-      this.advanceRoom();
+      return;
     }
+
+    if (this.pendingAfterChoice === 'boss') {
+      this.advanceRoom();
+      return;
+    }
+
+    this.openRouteChoice();
+  }
+
+  /** 房间之间选一条路线，决定下一间房的规则 */
+  private openRouteChoice(): void {
+    const pool = [...ROUTES].sort(() => Math.random() - 0.5);
+    this.routeOptions = pool.slice(0, 2);
+    this.phase = 'route';
+  }
+
+  private handleRoute(input: Input): void {
+    if (input.justPressed('Digit1')) return this.pickRoute(0);
+    if (input.justPressed('Digit2')) return this.pickRoute(1);
+    if (!input.mouseJustPressed) return;
+    for (let i = 0; i < this.routeOptions.length; i++) {
+      if (pointInRect(input.mouseX, input.mouseY, routeRect(i, this.viewW, this.viewH))) {
+        this.pickRoute(i);
+        return;
+      }
+    }
+  }
+
+  private pickRoute(index: number): void {
+    const route = this.routeOptions[index];
+    if (!route) return;
+    this.pendingRoute = route;
+    this.routeOptions = [];
+    this.advanceRoom();
   }
 
   private handlePause(input: Input): void {
     if (input.justPressed('Escape')) {
-      this.phase = 'play';
+      this.phase = this.pauseReturn;
       return;
     }
     if (!input.mouseJustPressed) return;
 
     if (pointInRect(input.mouseX, input.mouseY, pauseButtonRect(0, this.viewW, this.viewH))) {
-      this.phase = 'play';
+      this.phase = this.pauseReturn;
       return;
     }
     if (pointInRect(input.mouseX, input.mouseY, pauseButtonRect(1, this.viewW, this.viewH))) {
@@ -435,6 +583,236 @@ export class World {
     this.level = new Level();
     this.setupRun();
     this.phase = 'title';
+  }
+
+  private applyRoute(room: Room): void {
+    const route = this.roomRoute;
+    if (!route) return;
+    const p = this.player;
+
+    switch (route.id) {
+      case 'armory':
+        p.mags = p.mags.map((_, i) => this.maxMag(i));
+        this.dropMul = Math.max(this.dropMul, 1.8);
+        this.seedArmoryCrates(room);
+        break;
+      case 'clinic':
+        p.hp = Math.min(p.maxHp, p.hp + p.maxHp * 0.4);
+        this.texts.push(new FloatText(p.x, p.y - 30, '医疗站：+40% 生命', '#5eff9b', 13));
+        break;
+      case 'elite':
+        this.dropMul = Math.max(this.dropMul, 1.8);
+        break;
+      case 'cursed': {
+        const pool = [...UPGRADES].sort(() => Math.random() - 0.5);
+        const gift = pool[0];
+        if (gift) {
+          this.applyUpgrade(gift);
+          this.upgrades.push(gift);
+          this.texts.push(new FloatText(p.x, p.y - 30, `诅咒馈赠：${gift.name}`, '#ff6bd6', 13));
+        }
+        break;
+      }
+    }
+  }
+
+  private spawnEnvironment(room: Room): void {
+    this.barrels = [];
+    this.grids = [];
+
+    const count = this.isBossRoom
+      ? 4
+      : ENV_CFG.barrelsPerRoom[Math.min(this.roomIndex, ENV_CFG.barrelsPerRoom.length - 1)];
+    for (let i = 0; i < count; i++) {
+      let point = this.level.randomPointInRoom(room, 2);
+      for (let t = 0; t < 10; t++) {
+        const candidate = this.level.randomPointInRoom(room, 2);
+        if (dist(candidate.x, candidate.y, this.player.x, this.player.y) > 120) {
+          point = candidate;
+          break;
+        }
+      }
+      this.barrels.push(new Barrel(point.x, point.y, ENV_CFG.barrelHp));
+    }
+
+    if (this.isBossRoom) return;
+    for (let i = 0; i < ENV_CFG.gridsPerRoom; i++) {
+      const point = this.level.randomPointInRoom(room, 2);
+      this.grids.push(new Grid(point.x - 34, point.y - 34, 68, 68));
+    }
+  }
+
+  private spawnBoss(room: Room): void {
+    const boss = new Zombie('boss', ZOMBIE_TYPES.boss, room.cx * TILE + TILE / 2, (room.y + 2) * TILE);
+    boss.alert = true;
+    boss.specialT = 3.5;
+    this.zombies.push(boss);
+    this.particles.push(new Particle(boss.x, boss.y, 0, 0, 0.7, 96, '#ff2d55', 'ring', 0));
+  }
+
+  private updateEnvironment(dt: number): void {
+    const p = this.player;
+
+    for (const barrel of this.barrels) barrel.flash = Math.max(0, barrel.flash - dt * 4);
+
+    for (const g of this.grids) {
+      g.timer -= dt;
+      if (g.timer <= 0) {
+        g.on = !g.on;
+        g.timer = g.on ? 2.2 : 2.6;
+      }
+      if (!g.on) continue;
+
+      const insideX = p.x > g.x - p.radius && p.x < g.x + g.w + p.radius;
+      const insideY = p.y > g.y - p.radius && p.y < g.y + g.h + p.radius;
+      if (insideX && insideY) {
+        p.hp -= ENV_CFG.gridDamage * dt;
+        p.hitFlash = Math.max(p.hitFlash, 0.35);
+        if (p.hp <= 0) {
+          p.hp = 0;
+          this.endRun('dead', '你被电成了焦炭。');
+        }
+      }
+
+      for (const z of this.zombies) {
+        if (z.dead) continue;
+        if (z.x > g.x && z.x < g.x + g.w && z.y > g.y && z.y < g.y + g.h) {
+          z.hp -= ENV_CFG.gridDamage * dt * 2.4;
+          z.hitFlash = 0.12;
+          if (z.hp <= 0) this.killZombie(z);
+        }
+      }
+    }
+
+    for (const s of this.shockwaves) {
+      s.r += s.speed * dt;
+      if (!s.damaged) {
+        const d = dist(s.x, s.y, p.x, p.y);
+        if (Math.abs(d - s.r) < 22 + p.radius) {
+          s.damaged = true;
+          this.damagePlayer(26, 6, s.x, s.y);
+        }
+      }
+      if (s.r > s.maxR) s.dead = true;
+    }
+    this.shockwaves = this.shockwaves.filter((s) => !s.dead);
+
+    this.shutterCd = Math.max(0, this.shutterCd - dt);
+    if (this.shutterTimer > 0) {
+      this.shutterTimer -= dt;
+      if (this.shutterTimer <= 0) this.level.blockers = [];
+    }
+  }
+
+  private dropShutter(): void {
+    const room = this.room;
+    if (!room) return;
+    const rect = this.level.roomRect(room);
+    const p = this.player;
+
+    let tx = 0;
+    let ty = 0;
+    for (const z of this.zombies) {
+      if (z.dead) continue;
+      const d = dist(z.x, z.y, p.x, p.y);
+      if (d > 420 || d < 1) continue;
+      tx += (z.x - p.x) / d;
+      ty += (z.y - p.y) / d;
+    }
+
+    if (Math.abs(tx) >= Math.abs(ty)) {
+      const x = p.x + (tx >= 0 ? 70 : -70);
+      this.level.blockers = [{ x, y: rect.y, w: 18, h: rect.h }];
+    } else {
+      const y = p.y + (ty >= 0 ? 70 : -70);
+      this.level.blockers = [{ x: rect.x, y, w: rect.w, h: 18 }];
+    }
+
+    this.shutterTimer = ENV_CFG.shutterTtl;
+    this.shutterCd = ENV_CFG.shutterCd;
+    this.shake += 8;
+    this.talk('应急闸门落下', 1.0);
+  }
+
+  private castShockwave(): void {
+    const p = this.player;
+    const skill = SKILL_CFG.shockwave;
+    if (this.shockCd > 0) return;
+    if (p.infection < skill.cost) {
+      this.texts.push(new FloatText(p.x, p.y - 26, '感染不足', '#ff8ea3', 12));
+      return;
+    }
+
+    p.infection -= skill.cost;
+    this.shockCd = skill.cd;
+    this.blast(p.x, p.y, skill.radius, skill.damage * p.damageMul, skill.knock, '#79f6ff');
+    this.shake += 10;
+    this.flash = Math.min(0.6, this.flash + 0.25);
+    this.texts.push(new FloatText(p.x, p.y - 30, '感染冲击', '#79f6ff', 14));
+    this.addNoise(p.x, p.y, 520);
+  }
+
+  private castHeal(): void {
+    const p = this.player;
+    const skill = SKILL_CFG.heal;
+    if (this.healCd > 0) return;
+    if (p.infection < skill.cost) {
+      this.texts.push(new FloatText(p.x, p.y - 26, '感染不足', '#ff8ea3', 12));
+      return;
+    }
+
+    p.infection -= skill.cost;
+    this.healCd = skill.cd;
+    p.hp = Math.min(p.maxHp, p.hp + skill.heal);
+    this.texts.push(new FloatText(p.x, p.y - 30, `+${skill.heal} HP`, '#5eff9b', 14));
+    this.spawnSparks(p.x, p.y, '#5eff9b', 8);
+  }
+
+  private hitBarrel(barrel: Barrel, damage: number): void {
+    if (barrel.dead) return;
+    barrel.hp -= damage;
+    barrel.flash = 0.3;
+    if (barrel.hp > 0) return;
+
+    barrel.dead = true;
+    this.barrels = this.barrels.filter((o) => o !== barrel);
+    this.blast(barrel.x, barrel.y, ENV_CFG.barrelBlastRadius, ENV_CFG.barrelDamage, 260, '#ffb347', undefined, true);
+    this.shake += 14;
+    this.flash = Math.min(0.8, this.flash + 0.3);
+  }
+
+  private bomberExplode(z: Zombie): void {
+    if (z.dead) return;
+    z.dead = true;
+    const radius = z.elite ? 155 : 122;
+    this.explode(z.x, z.y, radius, z.elite ? 46 : 34, 12);
+    this.zombies = this.zombies.filter((o) => o !== z);
+  }
+
+  private summonAdds(z: Zombie): void {
+    const room = this.room;
+    if (!room) return;
+    const rect = this.level.roomRect(room);
+    const count = z.elite ? 3 : 2;
+
+    for (let i = 0; i < count; i++) {
+      const a = rand(0, TAU);
+      const x = z.x + Math.cos(a) * rand(30, 62);
+      const y = z.y + Math.sin(a) * rand(30, 62);
+      if (this.level.isSolidAt(x, y)) continue;
+      // 不能在封锁的房间里把召唤物生成到墙外，否则这一波永远清不完
+      if (x < rect.x || x > rect.x + rect.w || y < rect.y || y > rect.y + rect.h) continue;
+
+      const kind: ZombieKind = Math.random() < 0.5 ? 'walker' : 'runner';
+      const add = new Zombie(kind, ZOMBIE_TYPES[kind], x, y);
+      add.alert = true;
+      add.memoryX = this.player.x;
+      add.memoryY = this.player.y;
+      add.memoryT = 6;
+      this.zombies.push(add);
+      this.particles.push(new Particle(x, y, 0, 0, 0.45, 34, '#c084ff', 'ring', 0));
+    }
+    this.texts.push(new FloatText(z.x, z.y - 28, '召唤', '#c084ff', 12));
   }
 
   private applyUpgrade(upgrade: UpgradeDef): void {
@@ -503,6 +881,22 @@ export class World {
       case 'lifesteal':
         p.lifesteal += 3;
         break;
+      case 'glassCannon':
+        p.damageMul *= 1.5;
+        p.maxHp = Math.max(40, p.maxHp - 40);
+        p.hp = Math.min(p.hp, p.maxHp);
+        break;
+      case 'frenzyRounds':
+        p.damageMul *= 1.4;
+        p.speedMul *= 0.75;
+        break;
+      case 'heavyMag':
+        p.magMul *= 2;
+        p.reloadMul *= 1.8;
+        break;
+      case 'silentHunt':
+        p.damageMul *= 0.75;
+        break;
     }
   }
 
@@ -514,6 +908,16 @@ export class World {
     p.invuln = Math.max(0, p.invuln - dt);
     p.dashCd = Math.max(0, p.dashCd - dt);
     p.infection = Math.max(0, p.infection - PLAYER_CFG.infectionDecay * dt);
+
+    if (p.infection >= p.maxInfection - 0.01) {
+      this.mutationT += dt;
+      if (this.mutationT >= 2.5) {
+        this.endRun('dead', '感染达到临界 — 你变异了。');
+        return;
+      }
+    } else {
+      this.mutationT = Math.max(0, this.mutationT - dt * 2);
+    }
 
     let mx = 0;
     let my = 0;
@@ -547,10 +951,17 @@ export class World {
       this.particles.push(new Particle(p.x, p.y, 0, 0, 0.3, 46, '#79f6ff', 'ring', 0));
 
       if (p.dashBlast > 0) {
-        this.blast(p.x, p.y, 86 + p.dashBlast * 16, 18 * p.dashBlast, 300, '#79f6ff');
+        const power = this.hasSynergy('thornCharge') ? 2 : 1;
+        this.blast(p.x, p.y, 86 + p.dashBlast * 16, 18 * p.dashBlast * power, 300 * power, '#79f6ff');
         this.shake += 5;
       }
     }
+
+    this.shockCd = Math.max(0, this.shockCd - dt);
+    this.healCd = Math.max(0, this.healCd - dt);
+    if (input.justPressed('KeyQ')) this.castShockwave();
+    if (input.justPressed('KeyE')) this.castHeal();
+    if (input.justPressed('KeyG') && this.shutterCd <= 0 && this.shutterTimer <= 0) this.dropShutter();
 
     if (p.dashTimer > 0) {
       p.dashTimer -= dt;
@@ -639,7 +1050,7 @@ export class World {
     const p = this.player;
     if (p.reloadTimer > 0) return;
     if (p.mags[p.weaponIndex] >= this.maxMag(p.weaponIndex)) return;
-    const time = WEAPONS[p.weaponIndex].reloadTime * p.reloadMul;
+    const time = WEAPONS[p.weaponIndex].reloadTime * p.reloadMul * (this.hasSynergy('overload') ? 0.7 : 1);
     p.reloadTimer = time;
     p.reloadTotal = time;
   }
@@ -681,7 +1092,8 @@ export class World {
     p.vy -= Math.sin(angle) * weapon.knockback * 0.45;
     this.shake += weapon.shake;
     this.flash = Math.min(0.35, this.flash + weapon.shake * 0.012);
-    this.addNoise(muzzleX, muzzleY, weapon.noiseRadius * this.noiseMul);
+    const noiseScale = this.hasUpgrade('silentHunt') ? 0.3 : 1;
+    this.addNoise(muzzleX, muzzleY, weapon.noiseRadius * this.noiseMul * noiseScale);
   }
 
   private addNoise(x: number, y: number, r: number): void {
@@ -708,6 +1120,16 @@ export class World {
           break;
         }
 
+        for (const barrel of this.barrels) {
+          if (barrel.dead) continue;
+          if (dist(b.x, b.y, barrel.x, barrel.y) < barrel.r + 2) {
+            this.hitBarrel(barrel, b.damage);
+            b.dead = true;
+            break;
+          }
+        }
+        if (b.dead) break;
+
         for (const z of this.zombies) {
           if (z.dead || b.pierced.includes(z)) continue;
           if (dist(b.x, b.y, z.x, z.y) < z.radius + 2) {
@@ -723,7 +1145,16 @@ export class World {
   }
 
   private hitZombie(z: Zombie, b: Bullet): void {
-    z.hp -= b.damage;
+    let damage = b.damage;
+    if (z.kind === 'shielder' && z.shieldT <= 0) {
+      const incoming = Math.atan2(b.vy, b.vx);
+      let diff = Math.abs(incoming - z.facing);
+      if (diff > Math.PI) diff = TAU - diff;
+      if (diff < 1.5) damage *= 0.25;
+    }
+    if (this.hasSynergy('hollowPoint') && (z.elite || z.kind === 'shielder')) damage *= 1.6;
+
+    z.hp -= damage;
     z.hitFlash = 0.14;
     const a = Math.atan2(b.vy, b.vx);
     const k = b.knockback * (1 - z.def.knockResist);
@@ -734,9 +1165,9 @@ export class World {
     this.spawnBlood(b.x, b.y, 3, z.def.color);
     if (z.hp <= 0) this.killZombie(z);
 
-    if (this.player.arc > 0) this.arcZap(z, b.damage * 0.3);
+    if (this.player.arc > 0) this.arcZap(z, damage * 0.3);
     if (this.player.explosive > 0) {
-      this.blast(b.x, b.y, 58 + this.player.explosive * 10, b.damage * 0.5, 90, '#ffb347', z);
+      this.blast(b.x, b.y, 58 + this.player.explosive * 10, damage * 0.5, 90, '#ffb347', z);
     }
   }
 
@@ -750,16 +1181,34 @@ export class World {
       this.bolts.push({ x1: from.x, y1: from.y, x2: t.x, y2: t.y, life: 0.14, maxLife: 0.14 });
       t.hp -= damage;
       t.hitFlash = 0.14;
+      if (this.hasSynergy('cryoArc')) t.slowT = Math.max(t.slowT, 2);
       if (t.hp <= 0) this.killZombie(t);
     }
   }
 
-  private blast(x: number, y: number, radius: number, damage: number, knock: number, color: string, exclude?: Zombie): void {
+  private blast(
+    x: number,
+    y: number,
+    radius: number,
+    damage: number,
+    knock: number,
+    color: string,
+    exclude?: Zombie,
+    hurtPlayer = false,
+  ): void {
     this.particles.push(new Particle(x, y, 0, 0, 0.32, radius * 0.8, color, 'ring', 0));
     for (let i = 0; i < 8; i++) {
       const a = rand(0, TAU);
       const sp = rand(60, 240);
       this.particles.push(new Particle(x, y, Math.cos(a) * sp, Math.sin(a) * sp, rand(0.15, 0.3), rand(2, 4), color, 'spark', 6));
+    }
+
+    if (hurtPlayer) {
+      const pd = dist(x, y, this.player.x, this.player.y);
+      if (pd < radius) {
+        const f = 1 - pd / radius;
+        this.damagePlayer(damage * 0.35 * f, 4 * f, x, y);
+      }
     }
 
     for (const z of this.zombies) {
@@ -769,11 +1218,18 @@ export class World {
       const falloff = 1 - d / (radius + z.radius);
       z.hp -= damage * falloff;
       z.hitFlash = 0.16;
+      if (z.kind === 'shielder') z.shieldT = 3;
+      if (this.hasSynergy('shatter')) z.slowT = Math.max(z.slowT, 1.6);
       const a = Math.atan2(z.y - y, z.x - x);
       const k = knock * (1 - z.def.knockResist);
       z.vx += Math.cos(a) * k;
       z.vy += Math.sin(a) * k;
       if (z.hp <= 0) this.killZombie(z);
+    }
+
+    for (const barrel of [...this.barrels]) {
+      if (barrel.dead) continue;
+      if (dist(x, y, barrel.x, barrel.y) < radius + barrel.r) this.hitBarrel(barrel, damage);
     }
   }
 
@@ -786,11 +1242,19 @@ export class World {
 
     const p = this.player;
     if (p.lifesteal > 0) p.hp = Math.min(p.maxHp, p.hp + p.lifesteal);
+    if (this.hasSynergy('bloodRage') && p.hp / p.maxHp <= 0.4) p.hp = Math.min(p.maxHp, p.hp + 4);
 
     const cap = p.maxInfection * PLAYER_CFG.infectionKillCap;
     if (p.infection < cap) p.infection = Math.min(cap, p.infection + PLAYER_CFG.infectionPerKill);
 
     if (z.kind === 'bloater') this.explode(z.x, z.y, 150, 22, 20);
+    if (z.kind === 'bomber') this.explode(z.x, z.y, 110, 26, 8);
+    if (z.kind === 'boss') {
+      this.shake += 22;
+      this.flash = Math.min(1, this.flash + 0.6);
+      this.texts.push(new FloatText(z.x, z.y - 40, '目标清除', '#ffd166', 20));
+      this.waveGapTimer = 2.2;
+    }
 
     const chance = Math.min(0.6, 0.12 * this.dropMul + p.scavenger);
     if (z.elite) {
@@ -851,8 +1315,6 @@ export class World {
     if (p.hp <= 0) {
       p.hp = 0;
       this.endRun('dead', '你被撕碎了。');
-    } else if (p.infection >= p.maxInfection) {
-      this.endRun('dead', '感染达到临界 — 你变异了。');
     }
   }
 
@@ -865,9 +1327,22 @@ export class World {
       z.attackCd = Math.max(0, z.attackCd - dt);
       z.hitFlash = Math.max(0, z.hitFlash - dt * 5);
       z.slowT = Math.max(0, z.slowT - dt);
+      z.shieldT = Math.max(0, z.shieldT - dt);
       z.bob += dt * (2 + def.speed * 0.02);
 
       const dp = dist(z.x, z.y, p.x, p.y);
+
+      if (z.kind === 'boss') {
+        z.specialT -= dt;
+        if (z.specialT <= 0) {
+          const enraged = z.hp < z.def.hp * 0.5;
+          z.specialT = enraged ? 4.4 : 5.8;
+          this.shockwaves.push(new Shockwave(z.x, z.y));
+          this.shake += 12;
+          this.texts.push(new FloatText(z.x, z.y - 44, '震荡', '#ff2d55', 15));
+          if (enraged) this.summonAdds(z);
+        }
+      }
 
       if (z.kind === 'bloater' && dp < z.radius + p.radius + 6) {
         this.killZombie(z);
@@ -944,7 +1419,21 @@ export class World {
 
         const slow = z.slowT > 0 ? 0.6 : 1;
 
-        if (def.ranged && sees) {
+        if (z.kind === 'summoner' && sees) {
+          if (dp < 240) {
+            dirX = -dirX;
+            dirY = -dirY;
+          } else if (dp < 340) {
+            dirX = 0;
+            dirY = 0;
+          }
+          speed = def.speed * this.zombieSpeedMul * slow;
+          z.specialT -= dt;
+          if (z.specialT <= 0) {
+            z.specialT = def.attackCd;
+            this.summonAdds(z);
+          }
+        } else if (z.kind === 'spitter' && sees) {
           if (dp < 210) {
             dirX = -dirX;
             dirY = -dirY;
@@ -959,6 +1448,20 @@ export class World {
             z.attackCd = def.attackCd;
             this.spawnSparks(z.x + Math.cos(a) * 16, z.y + Math.sin(a) * 16, def.color, 4);
           }
+        } else if (z.kind === 'bomber') {
+          if (z.fuse > 0) {
+            z.fuse -= dt;
+            speed = 0;
+            if (z.fuse <= 0) {
+              this.bomberExplode(z);
+              continue;
+            }
+          } else if (dp < def.attackRange + p.radius) {
+            z.fuse = def.windup;
+            speed = 0;
+          } else {
+            speed = def.speed * this.zombieSpeedMul * slow;
+          }
         } else if (!def.ranged && dp < def.attackRange + p.radius) {
           speed = 0;
           if (z.attackCd <= 0) {
@@ -966,7 +1469,8 @@ export class World {
             z.attackCd = def.attackCd + def.windup;
           }
         } else {
-          speed = def.speed * this.zombieSpeedMul * slow * (z.alert ? 1 : 0.5);
+          const rage = z.kind === 'boss' && z.hp < z.def.hp * 0.5 ? 1.25 : 1;
+          speed = def.speed * this.zombieSpeedMul * slow * rage * (z.alert ? 1 : 0.5);
         }
 
         moveX = dirX * speed;
@@ -992,6 +1496,8 @@ export class World {
       z.vy = damp(z.vy, moveY + sepY * 6, 0.0001, dt);
       z.x += z.vx * dt;
       z.y += z.vy * dt;
+
+      if (Math.hypot(moveX, moveY) > 1) z.facing = Math.atan2(moveY, moveX);
 
       const fixed = this.level.collideCircle(z.x, z.y, z.radius);
       z.x = fixed.x;
@@ -1170,7 +1676,13 @@ export class World {
 
   private applyModifier(): void {
     const room = this.room;
-    this.modifier = this.modifierPool[this.roomIndex % this.modifierPool.length] ?? null;
+    const idx = this.roomIndex % Math.max(1, this.modifierPool.length);
+    if (this.roomRoute?.id === 'cursed') {
+      const dangers = this.modifierPool.filter((m) => m.tone === 'danger');
+      this.modifier = dangers[idx % Math.max(1, dangers.length)] ?? this.modifierPool[idx] ?? null;
+    } else {
+      this.modifier = this.modifierPool[idx] ?? null;
+    }
     this.zombieSpeedMul = 1;
     this.zombieHpMul = 1;
     this.noiseMul = 1;
@@ -1241,15 +1753,21 @@ export class World {
       return 'spitter';
     }
     if (this.roomIndex === 2) {
-      if (r < 0.4) return 'walker';
-      if (r < 0.68) return 'runner';
-      if (r < 0.86) return 'spitter';
-      return 'brute';
+      if (r < 0.34) return 'walker';
+      if (r < 0.58) return 'runner';
+      if (r < 0.72) return 'spitter';
+      if (r < 0.82) return 'shielder';
+      if (r < 0.9) return 'bomber';
+      if (r < 0.96) return 'brute';
+      return 'summoner';
     }
     if (r < 0.28) return 'walker';
-    if (r < 0.56) return 'runner';
-    if (r < 0.74) return 'spitter';
-    if (r < 0.9) return 'brute';
+    if (r < 0.5) return 'runner';
+    if (r < 0.63) return 'spitter';
+    if (r < 0.75) return 'brute';
+    if (r < 0.85) return 'shielder';
+    if (r < 0.93) return 'bomber';
+    if (r < 0.98) return 'summoner';
     return 'bloater';
   }
 

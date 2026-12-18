@@ -1,5 +1,5 @@
 import { TILE, LEVEL_COLS, LEVEL_ROWS, RUN_CFG } from './config';
-import { clamp, randInt, rectsOverlap, resolveCircleRect, type Rect } from '../core/math';
+import { clamp, randInt, resolveCircleRect, type Rect } from '../core/math';
 
 export interface Room extends Rect {
   cx: number;
@@ -15,6 +15,8 @@ export class Level {
   rooms: Room[] = [];
   spawn = { x: 0, y: 0 };
   gates: Rect[] = [];
+  /** 应急闸门等临时障碍 */
+  blockers: Rect[] = [];
 
   constructor() {
     this.tiles = new Uint8Array(this.cols * this.rows);
@@ -22,18 +24,32 @@ export class Level {
   }
 
   private generate(): void {
-    for (let attempt = 0; attempt < 16; attempt++) {
-      this.rooms = [];
-      for (let i = 0; i < 800 && this.rooms.length < RUN_CFG.rooms; i++) {
-        const w = randInt(12, 15);
-        const h = randInt(10, 13);
-        const x = randInt(2, this.cols - w - 3);
-        const y = randInt(2, this.rows - h - 3);
-        const room: Room = { x, y, w, h, cx: Math.floor(x + w / 2), cy: Math.floor(y + h / 2) };
-        if (this.rooms.some((r) => rectsOverlap(r, room, 2))) continue;
-        this.rooms.push(room);
-      }
-      if (this.rooms.length >= RUN_CFG.rooms) break;
+    this.rooms = [];
+
+    /** 把地图切成 3×2 的格子，每格放一间房，保证 5 间房一定排得下 */
+    const cols = 3;
+    const rows = 2;
+    const cells = Array.from({ length: cols * rows }, (_, i) => i);
+    for (let i = cells.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [cells[i], cells[j]] = [cells[j], cells[i]];
+    }
+
+    const cellW = Math.floor((this.cols - 4) / cols);
+    const cellH = Math.floor((this.rows - 4) / rows);
+    const total = Math.min(RUN_CFG.rooms + 1, cells.length);
+
+    for (let i = 0; i < total; i++) {
+      const cell = cells[i];
+      const cw = cell % cols;
+      const ch = Math.floor(cell / cols);
+      const maxW = Math.min(12, cellW - 2);
+      const maxH = Math.min(13, cellH - 2);
+      const w = randInt(10, Math.max(10, maxW));
+      const h = randInt(9, Math.max(9, maxH));
+      const x = 2 + cw * cellW + randInt(1, Math.max(1, cellW - w - 2));
+      const y = 2 + ch * cellH + randInt(1, Math.max(1, cellH - h - 2));
+      this.rooms.push({ x, y, w, h, cx: Math.floor(x + w / 2), cy: Math.floor(y + h / 2) });
     }
 
     if (this.rooms.length === 0) {
@@ -96,6 +112,9 @@ export class Level {
     for (const g of this.gates) {
       if (x >= g.x && x < g.x + g.w && y >= g.y && y < g.y + g.h) return true;
     }
+    for (const b of this.blockers) {
+      if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) return true;
+    }
     return false;
   }
 
@@ -120,6 +139,13 @@ export class Level {
       }
       for (const g of this.gates) {
         const fixed = resolveCircleRect(px, py, r, g.x, g.y, g.w, g.h);
+        if (fixed) {
+          px = fixed.x;
+          py = fixed.y;
+        }
+      }
+      for (const b of this.blockers) {
+        const fixed = resolveCircleRect(px, py, r, b.x, b.y, b.w, b.h);
         if (fixed) {
           px = fixed.x;
           py = fixed.y;

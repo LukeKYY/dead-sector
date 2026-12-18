@@ -1,7 +1,7 @@
 {
   "name": "dead-sector",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "DEAD SECTOR — 俯视角丧尸清理肉鸽原型 / top-down zombie cleanup roguelike prototype",
   "keywords": ["game", "roguelike", "canvas", "typescript", "vite", "zombie"],
